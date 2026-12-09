@@ -1256,10 +1256,19 @@ async def iter_real_model_stream_infer(
         # them available even when this request disables thinking.
         if begin_think_tokens:
             generate_config.begin_think_token_ids = begin_think_tokens
+        has_external_think_prefix = (
+            generate_config.structural_tag is not None
+            and sampling.structural_tag_has_think_prefix
+        )
         reasoning_format = None
-        if generate_env_config is not None and configured_thinking_mode in (
-            ThinkingMode.ENABLED,
-            ThinkingMode.ADAPTIVE,
+        if (
+            not has_external_think_prefix
+            and generate_env_config is not None
+            and configured_thinking_mode
+            in (
+                ThinkingMode.ENABLED,
+                ThinkingMode.ADAPTIVE,
+            )
         ):
             reasoning_format = _dash_sc_reasoning_format(
                 generate_env_config,
@@ -1282,8 +1291,10 @@ async def iter_real_model_stream_infer(
                 # any future engine-side mutation request-local; inner lists are
                 # shared (snapshot is read-only by contract).
                 generate_config.stop_words_list = list(extra_stop_word_ids)
-        if generate_env_config is None:
-            final_constraint = generate_config.finalize_response_format()
+        if generate_env_config is None or has_external_think_prefix:
+            final_constraint = generate_config.finalize_response_format(
+                skip_reasoning_envelope=has_external_think_prefix
+            )
         else:
             final_constraint = generate_config.add_thinking_params(
                 _hf_tokenizer(tokenizer),
@@ -1295,8 +1306,16 @@ async def iter_real_model_stream_infer(
                 ),
                 reasoning_format=reasoning_format,
             )
-        if runtime.eos_tokens and not generate_config.end_think_token_ids:
-            generate_config.end_think_token_ids = list(runtime.eos_tokens)
+        if not generate_config.end_think_token_ids:
+            if runtime.eos_tokens:
+                generate_config.end_think_token_ids = list(runtime.eos_tokens)
+            elif (
+                generate_env_config is not None
+                and generate_env_config.think_end_token_id != -1
+            ):
+                generate_config.end_think_token_ids = [
+                    generate_env_config.think_end_token_id
+                ]
         # All these are pre-resolved at servicer init via ``build_think_runtime``;
         # reading them here is O(1) and avoids per-request tokenizer.encode.
         eos_id = runtime.eos_token_id
@@ -1307,11 +1326,15 @@ async def iter_real_model_stream_infer(
         # ``runtime.phase2_enabled`` is the init-time gate (model_type + empty_tokens
         # availability). ``in_think_mode`` is per-request — ``add_thinking_params``
         # sets it from generate_config and a request can override it.
-        phase2_enabled = runtime.phase2_enabled and (
-            configured_thinking_mode == ThinkingMode.ENABLED
+        phase2_enabled = (
+            not has_external_think_prefix
+            and runtime.phase2_enabled
+            and (configured_thinking_mode == ThinkingMode.ENABLED)
         )
-        adaptive_phase2_pending = runtime.phase2_enabled and (
-            configured_thinking_mode == ThinkingMode.ADAPTIVE
+        adaptive_phase2_pending = (
+            not has_external_think_prefix
+            and runtime.phase2_enabled
+            and (configured_thinking_mode == ThinkingMode.ADAPTIVE)
         )
         cumulative_sent_ids: list[int] = []
         generate_think_token_num: Optional[int] = None
@@ -1932,7 +1955,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                 )
                 if normalized is not None:
                     sampling = replace(sampling, structural_tag=normalized)
-                field_name = "tool_call_structural_tag"
+                field_name = sampling.structural_tag_field_name
             elif sampling.response_format is not None:
                 ok, normalized = await asyncio.to_thread(
                     validator.validate_and_norm_response_format,
@@ -1985,6 +2008,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             "protocol": "dash_sc_grpc",
             "priority": priority,
         }
+
     def _record_and_report_chunk(
         self,
         record: GrpcAccessRecord,

@@ -767,6 +767,180 @@ class DashScGrpcRequestTest(TestCase):
         sp = parse_sampling_params(req)
         self.assertEqual(sp.to_generate_config().structural_tag, tag)
 
+    def test_parse_sampling_unified_structural_tag_and_think_prefix_flag(self) -> None:
+        tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    {
+                        "type": "any_tokens",
+                        "exclude_tokens": ["<|open|>", "<|close|>", "[EOS]"],
+                    },
+                    {"type": "token", "token": "<|close|>"},
+                    {"type": "const_string", "value": "think"},
+                    {"type": "token", "token": "<|sep|>"},
+                ],
+            },
+        }
+
+        def _set_think_prefix_string(
+            req: predict_v2_pb2.ModelInferRequest, value: str
+        ) -> None:
+            req.parameters["structural_tag_has_think_prefix"].string_param = value
+
+        def _set_think_prefix_bool(
+            req: predict_v2_pb2.ModelInferRequest, value: bool
+        ) -> None:
+            req.parameters["structural_tag_has_think_prefix"].bool_param = value
+
+        def _set_think_prefix_int64(
+            req: predict_v2_pb2.ModelInferRequest, value: int
+        ) -> None:
+            req.parameters["structural_tag_has_think_prefix"].int64_param = value
+
+        prefix_cases = [
+            (
+                "string_list_true",
+                lambda r: _set_think_prefix_string(r, "[true]"),
+                True,
+            ),
+            (
+                "string_list_false",
+                lambda r: _set_think_prefix_string(r, "[false]"),
+                False,
+            ),
+            (
+                "string_plain_true",
+                lambda r: _set_think_prefix_string(r, "true"),
+                True,
+            ),
+            (
+                "string_blank",
+                lambda r: _set_think_prefix_string(r, "   "),
+                False,
+            ),
+            (
+                "string_invalid_json",
+                lambda r: _set_think_prefix_string(r, "not-json"),
+                False,
+            ),
+            (
+                "string_empty_list",
+                lambda r: _set_think_prefix_string(r, "[]"),
+                False,
+            ),
+            (
+                "string_non_list_json",
+                lambda r: _set_think_prefix_string(r, "{}"),
+                False,
+            ),
+            (
+                "bool_param_true",
+                lambda r: _set_think_prefix_bool(r, True),
+                True,
+            ),
+            (
+                "int64_param_1",
+                lambda r: _set_think_prefix_int64(r, 1),
+                True,
+            ),
+            ("omitted", lambda r: None, False),
+        ]
+        for label, set_flag, expected in prefix_cases:
+            with self.subTest(label=label):
+                req = predict_v2_pb2.ModelInferRequest()
+                req.parameters["unified_structural_tag"].string_param = json.dumps(
+                    [json.dumps(tag, ensure_ascii=False)], ensure_ascii=False
+                )
+                set_flag(req)
+
+                sp = parse_sampling_params(req)
+                self.assertEqual(json.loads(sp.structural_tag), tag)
+                self.assertIs(sp.structural_tag_has_think_prefix, expected)
+                self.assertEqual(sp.structural_tag_field_name, "unified_structural_tag")
+                config = sp.to_generate_config()
+                self.assertEqual(config.structural_tag, tag)
+                self.assertIsNone(config.response_format)
+
+    def test_parse_sampling_unified_structural_tag_overrides_other_grammars(
+        self,
+    ) -> None:
+        unified = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [{"type": "const_string", "value": "ok"}],
+            },
+        }
+        req = predict_v2_pb2.ModelInferRequest()
+        req.parameters["unified_structural_tag"].string_param = json.dumps(unified)
+        req.parameters["tool_call_structural_tag"].string_param = json.dumps(
+            _tool_call_structural_tag()
+        )
+        req.parameters["response_format"].string_param = json.dumps(
+            {
+                "type": "json_schema",
+                "json_schema": {"name": "s", "schema": {"type": "object"}},
+            }
+        )
+        req.parameters["json_format"].bool_param = True
+        req.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+
+        sp = parse_sampling_params(req)
+        self.assertEqual(json.loads(sp.structural_tag), unified)
+        self.assertIsNone(sp.response_format)
+        self.assertFalse(sp.json_format)
+        self.assertTrue(sp.structural_tag_has_think_prefix)
+
+        config = sp.to_generate_config()
+        self.assertEqual(config.structural_tag, unified)
+        self.assertIsNone(config.response_format)
+
+    def test_parse_sampling_bad_or_empty_unified_structural_tag(self) -> None:
+        req = predict_v2_pb2.ModelInferRequest()
+        req.parameters["unified_structural_tag"].string_param = "not-json"
+        with self.assertRaisesRegex(DashScParameterError, "unified_structural_tag"):
+            parse_sampling_params(req)
+
+        empty_req = predict_v2_pb2.ModelInferRequest()
+        empty_req.parameters["unified_structural_tag"].string_param = "[]"
+        empty_req.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+        sp = parse_sampling_params(empty_req)
+        self.assertIsNone(sp.structural_tag)
+        self.assertFalse(sp.structural_tag_has_think_prefix)
+
+        # Empty unified_structural_tag falls back to legacy tool_call_structural_tag
+        # and still honors structural_tag_has_think_prefix.
+        fallback_req = predict_v2_pb2.ModelInferRequest()
+        fallback_req.parameters["unified_structural_tag"].string_param = "[]"
+        fallback_req.parameters["tool_call_structural_tag"].string_param = json.dumps(
+            _tool_call_structural_tag()
+        )
+        fallback_req.parameters["structural_tag_has_think_prefix"].string_param = (
+            "[true]"
+        )
+        sp_fallback = parse_sampling_params(fallback_req)
+        self.assertEqual(
+            json.loads(sp_fallback.structural_tag), _tool_call_structural_tag()
+        )
+        self.assertTrue(sp_fallback.structural_tag_has_think_prefix)
+        self.assertEqual(
+            sp_fallback.structural_tag_field_name, "tool_call_structural_tag"
+        )
+
+    def test_parse_sampling_unified_structural_tag_skips_legacy_wrapper_rewrite(
+        self,
+    ) -> None:
+        sequence_tag = _dashscope_sequence_tool_call_structural_tag()
+        req = predict_v2_pb2.ModelInferRequest()
+        req.parameters["unified_structural_tag"].string_param = json.dumps(
+            sequence_tag, ensure_ascii=False
+        )
+        sp = parse_sampling_params(req)
+        # Unlike legacy tool_call_structural_tag, unified_structural_tag is NOT rewritten.
+        self.assertEqual(json.loads(sp.structural_tag), sequence_tag)
+
     def test_build_model_infer_request_carries_tool_call_structural_tag(self) -> None:
         tag = _tool_call_structural_tag()
         req = build_model_infer_request(
@@ -1012,7 +1186,9 @@ class DashScGrpcRequestTest(TestCase):
         _, sampling, other = parse_dash_sc_grpc_request(req)
         self.assertIsNotNone(sampling)
         self.assertIsNotNone(other)
-        self.assertFalse(sampling.to_generate_config(request_controls=other).can_use_pd_separation)
+        self.assertFalse(
+            sampling.to_generate_config(request_controls=other).can_use_pd_separation
+        )
 
     def test_parse_request_controls_bool(self) -> None:
         req = predict_v2_pb2.ModelInferRequest()
@@ -1625,9 +1801,7 @@ class BuildStreamResponseFromGenerateOutputsTest(TestCase):
         output = GenerateOutput(
             output_ids=torch.tensor([11, 12]),
             token_logprobs=torch.tensor([-math.inf, math.nan]),
-            top_logprob_token_ids=torch.tensor(
-                [[11, 21], [12, 22]], dtype=torch.int32
-            ),
+            top_logprob_token_ids=torch.tensor([[11, 21], [12, 22]], dtype=torch.int32),
             top_logprobs=torch.tensor([[-math.inf, math.nan], [math.inf, -0.5]]),
             aux_info=AuxInfo(input_len=1),
         )

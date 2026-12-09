@@ -2345,6 +2345,47 @@ class RawUpdateAndGrammarConflictTest(TestCase):
         )
         self.assertEqual(remain, {"stranger": 1})
 
+    def test_finalize_response_format_skip_reasoning_envelope_branches(self):
+        tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [{"type": "const_string", "value": "done"}],
+            },
+        }
+        for mode, in_think in (
+            (ThinkingMode.ENABLED, True),
+            (ThinkingMode.ADAPTIVE, False),
+            (ThinkingMode.DISABLED, False),
+        ):
+            with self.subTest(mode=mode):
+                cfg = GenerateConfig(
+                    thinking_mode=mode,
+                    in_think_mode=in_think,
+                    structural_tag=tag,
+                )
+                final = cfg.finalize_response_format(skip_reasoning_envelope=True)
+                self.assertEqual(cfg.structural_tag, tag)
+                self.assertIsNotNone(final)
+                # Repeated finalization without the flag must stay idempotent.
+                cfg.finalize_response_format()
+                self.assertEqual(cfg.structural_tag, tag)
+
+        # Multi-sequence / beam search must still be rejected in the skip branch.
+        for bad_kwargs in ({"num_return_sequences": 2}, {"num_beams": 2}):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                cfg = GenerateConfig(
+                    thinking_mode=ThinkingMode.ENABLED,
+                    in_think_mode=True,
+                    structural_tag=tag,
+                    **bad_kwargs,
+                )
+                with self.assertRaises(FtRuntimeException) as ctx:
+                    cfg.finalize_response_format(skip_reasoning_envelope=True)
+                self.assertEqual(
+                    ctx.exception.exception_type, ExceptionType.ERROR_INPUT_FORMAT_ERROR
+                )
+
 
 if __name__ == "__main__":
     main()

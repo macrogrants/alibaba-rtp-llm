@@ -4398,6 +4398,314 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(elements[1], {"type": "const_string", "value": "\n\n"})
         self.assertEqual(elements[2], tag["format"])
 
+    async def test_dash_generation_unified_structural_tag_with_think_prefix_skips_local_envelope(
+        self,
+    ) -> None:
+        unified_tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    {
+                        "type": "sequence",
+                        "elements": [
+                            {
+                                "type": "any_tokens",
+                                "exclude_tokens": ["<|open|>", "<|close|>", "[EOS]"],
+                            },
+                            {"type": "token", "token": "<|close|>"},
+                            {"type": "const_string", "value": "think"},
+                            {"type": "token", "token": "<|sep|>"},
+                        ],
+                    },
+                    {
+                        "type": "sequence",
+                        "elements": [
+                            {"type": "token", "token": "<|open|>"},
+                            {"type": "const_string", "value": "response"},
+                            {"type": "token", "token": "<|sep|>"},
+                            {
+                                "type": "any_tokens",
+                                "exclude_tokens": ["<|open|>", "<|close|>"],
+                            },
+                            {"type": "token", "token": "<|close|>"},
+                            {"type": "const_string", "value": "message"},
+                            {"type": "token", "token": "<|sep|>"},
+                        ],
+                    },
+                ],
+            },
+        }
+        tok = _dsv4_tokenizer()
+        for think_mode in ("enabled", "adaptive"):
+            with self.subTest(think_mode=think_mode):
+                visitor = _FakeVisitor(_FakeAsyncStream([]))
+                env_cfg = _GenerateEnvCfg()
+                env_cfg.think_mode = think_mode
+                servicer = DashScInferenceServicer(
+                    backend_visitor=visitor,
+                    tokenizer=tok,
+                    generate_env_config=env_cfg,
+                    think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+                )
+                req = self._valid_infer_request()
+                req.parameters["unified_structural_tag"].string_param = json.dumps(
+                    [json.dumps(unified_tag, ensure_ascii=False)], ensure_ascii=False
+                )
+                req.parameters["structural_tag_has_think_prefix"].string_param = (
+                    "[true]"
+                )
+
+                await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
+
+                self.assertEqual(visitor.enqueue_called, 1)
+                config = visitor.last_generate_input.generate_config
+                self.assertIsNone(config.response_format)
+                self.assertEqual(config.structural_tag, unified_tag)
+                self.assertEqual(config.end_think_token_ids, [128822, 271])
+                if think_mode == "enabled":
+                    self.assertTrue(config.in_think_mode)
+                # Repeated finalization stays idempotent and never double-wraps.
+                config.finalize_response_format()
+                self.assertEqual(config.structural_tag, unified_tag)
+
+    async def test_dash_generation_unified_structural_tag_without_think_prefix_preserves_envelope_behavior(
+        self,
+    ) -> None:
+        unified_no_think = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    {"type": "any_tokens", "exclude_tokens": ["<|open|>", "<|close|>"]},
+                    {"type": "token", "token": "<|close|>"},
+                    {"type": "const_string", "value": "message"},
+                    {"type": "token", "token": "<|sep|>"},
+                ],
+            },
+        }
+        tok = _dsv4_tokenizer()
+        env_cfg = _GenerateEnvCfg()
+        env_cfg.think_mode = "enabled"
+
+        # enable_thinking=True + structural_tag_has_think_prefix=[false] -> wraps locally
+        visitor = _FakeVisitor(_FakeAsyncStream([]))
+        servicer = DashScInferenceServicer(
+            backend_visitor=visitor,
+            tokenizer=tok,
+            generate_env_config=env_cfg,
+            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+        )
+        req = self._valid_infer_request()
+        req.parameters["enable_thinking"].bool_param = True
+        req.parameters["unified_structural_tag"].string_param = json.dumps(
+            unified_no_think, ensure_ascii=False
+        )
+        req.parameters["structural_tag_has_think_prefix"].string_param = "[false]"
+        await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
+        elements = visitor.last_generate_input.generate_config.structural_tag["format"][
+            "elements"
+        ]
+        self.assertEqual(elements[0]["end"], {"type": "token", "token": 128822})
+        self.assertEqual(elements[2], unified_no_think["format"])
+
+        # enable_thinking=False + structural_tag_has_think_prefix=[false] -> installs directly
+        visitor_no_think = _FakeVisitor(_FakeAsyncStream([]))
+        servicer_no_think = DashScInferenceServicer(
+            backend_visitor=visitor_no_think,
+            tokenizer=tok,
+            generate_env_config=env_cfg,
+            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+        )
+        req_no_think = self._valid_infer_request()
+        req_no_think.parameters["enable_thinking"].bool_param = False
+        req_no_think.parameters["unified_structural_tag"].string_param = json.dumps(
+            unified_no_think, ensure_ascii=False
+        )
+        req_no_think.parameters["structural_tag_has_think_prefix"].string_param = (
+            "[false]"
+        )
+        await _drain(
+            servicer_no_think.ModelStreamInfer(_areq_iter([req_no_think]), MagicMock())
+        )
+        self.assertEqual(
+            visitor_no_think.last_generate_input.generate_config.structural_tag,
+            unified_no_think,
+        )
+
+    async def test_dash_generation_unified_structural_tag_skips_empty_think_phase2(
+        self,
+    ) -> None:
+        unified_tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [{"type": "const_string", "value": "done"}],
+            },
+        }
+        tok = _dsv4_tokenizer()
+        env_cfg = _GenerateEnvCfg()
+        env_cfg.think_mode = "enabled"
+        out = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([1], dtype=torch.int32),
+                    finished=True,
+                    aux_info=AuxInfo(input_len=1, reuse_len=0),
+                )
+            ]
+        )
+        visitor = _FakeVisitor(_FakeAsyncStream([out]))
+        servicer = DashScInferenceServicer(
+            backend_visitor=visitor,
+            tokenizer=tok,
+            generate_env_config=env_cfg,
+            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+        )
+        req = self._valid_infer_request()
+        req.parameters["unified_structural_tag"].string_param = json.dumps(unified_tag)
+        req.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+        await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
+        # Token 1 must NOT trigger phase-2 re-enqueue when unified_structural_tag owns think prefix.
+        self.assertEqual(visitor.enqueue_called, 1)
+
+    async def test_dash_generation_unified_structural_tag_admission_error_names_field(
+        self,
+    ) -> None:
+        unified_tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [{"type": "const_string", "value": "bad"}],
+            },
+        }
+        validator = MagicMock()
+        validator.validate_and_norm_structural_tag.return_value = (False, None)
+        visitor = _FakeVisitor(_FakeAsyncStream([]))
+        servicer = DashScInferenceServicer(
+            backend_visitor=visitor, grammar_validator=validator
+        )
+        req = self._valid_infer_request()
+        req.parameters["unified_structural_tag"].string_param = json.dumps(unified_tag)
+        req.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+
+        responses = await _drain(
+            servicer.ModelStreamInfer(_areq_iter([req]), MagicMock())
+        )
+        self.assertEqual(visitor.enqueue_called, 0)
+        self.assertEqual(len(responses), 1)
+        self.assertIn("unified_structural_tag", str(responses[0]))
+
+    async def test_dash_generation_unified_structural_tag_edge_branches(
+        self,
+    ) -> None:
+        unified_tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [{"type": "const_string", "value": "ok"}],
+            },
+        }
+        tok = _dsv4_tokenizer()
+
+        # 1) generate_env_config=None + enable_thinking=True + has_think_prefix=True
+        visitor_no_env = _FakeVisitor(_FakeAsyncStream([]))
+        servicer_no_env = DashScInferenceServicer(backend_visitor=visitor_no_env)
+        req_no_env = self._valid_infer_request()
+        req_no_env.parameters["enable_thinking"].bool_param = True
+        req_no_env.parameters["unified_structural_tag"].string_param = json.dumps(
+            unified_tag
+        )
+        req_no_env.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+        await _drain(
+            servicer_no_env.ModelStreamInfer(_areq_iter([req_no_env]), MagicMock())
+        )
+        self.assertEqual(
+            visitor_no_env.last_generate_input.generate_config.structural_tag,
+            unified_tag,
+        )
+
+        # 2) ADAPTIVE mode + token 1 must NOT trigger adaptive_phase2_pending
+        out = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([1], dtype=torch.int32),
+                    finished=True,
+                    aux_info=AuxInfo(input_len=1, reuse_len=0),
+                )
+            ]
+        )
+        visitor_adaptive = _FakeVisitor(_FakeAsyncStream([out]))
+        env_adaptive = _GenerateEnvCfg()
+        env_adaptive.think_mode = "adaptive"
+        servicer_adaptive = DashScInferenceServicer(
+            backend_visitor=visitor_adaptive,
+            tokenizer=tok,
+            generate_env_config=env_adaptive,
+            think_runtime=build_think_runtime(tok, env_adaptive, "deepseek_v4"),
+        )
+        req_adaptive = self._valid_infer_request()
+        req_adaptive.parameters["unified_structural_tag"].string_param = json.dumps(
+            unified_tag
+        )
+        req_adaptive.parameters["structural_tag_has_think_prefix"].string_param = (
+            "[true]"
+        )
+        await _drain(
+            servicer_adaptive.ModelStreamInfer(_areq_iter([req_adaptive]), MagicMock())
+        )
+        self.assertEqual(visitor_adaptive.enqueue_called, 1)
+
+        # 3) Legacy tool_call_structural_tag overridden by response_format must NOT
+        # skip reasoning envelope even if structural_tag_has_think_prefix=[true].
+        visitor_rf = _FakeVisitor(_FakeAsyncStream([]))
+        env_enabled = _GenerateEnvCfg()
+        env_enabled.think_mode = "enabled"
+        servicer_rf = DashScInferenceServicer(
+            backend_visitor=visitor_rf,
+            tokenizer=tok,
+            generate_env_config=env_enabled,
+            think_runtime=build_think_runtime(tok, env_enabled, "deepseek_v4"),
+        )
+        req_rf = self._valid_infer_request()
+        req_rf.parameters["enable_thinking"].bool_param = True
+        req_rf.parameters["tool_call_structural_tag"].string_param = json.dumps(
+            unified_tag
+        )
+        req_rf.parameters["response_format"].string_param = json.dumps(
+            {"type": "json_object"}
+        )
+        req_rf.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+        await _drain(servicer_rf.ModelStreamInfer(_areq_iter([req_rf]), MagicMock()))
+        rf_elements = visitor_rf.last_generate_input.generate_config.structural_tag[
+            "format"
+        ]["elements"]
+        self.assertEqual(rf_elements[0]["end"], {"type": "token", "token": 128822})
+        self.assertEqual(rf_elements[2]["type"], "json_schema")
+
+        # 4) Empty runtime.eos_tokens falls back to generate_env_config.think_end_token_id
+        visitor_tid = _FakeVisitor(_FakeAsyncStream([]))
+        env_tid = _GenerateEnvCfg()
+        env_tid.think_mode = "enabled"
+        env_tid.think_end_token_id = 128822
+        env_tid.think_end_tag = ""
+        servicer_tid = DashScInferenceServicer(
+            backend_visitor=visitor_tid,
+            tokenizer=tok,
+            generate_env_config=env_tid,
+            think_runtime=build_think_runtime(None, None, None),
+        )
+        req_tid = self._valid_infer_request()
+        req_tid.parameters["unified_structural_tag"].string_param = json.dumps(
+            unified_tag
+        )
+        req_tid.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+        await _drain(servicer_tid.ModelStreamInfer(_areq_iter([req_tid]), MagicMock()))
+        self.assertEqual(
+            visitor_tid.last_generate_input.generate_config.end_think_token_ids,
+            [128822],
+        )
+
     async def test_dash_generation_budget_aliases_without_enable_thinking_are_enabled(
         self,
     ) -> None:

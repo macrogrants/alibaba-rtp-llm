@@ -355,6 +355,25 @@ def _parse_optional_bool(value: Any) -> bool | None:
     return None
 
 
+def _parse_optional_parameter_bool_list(
+    request: predict_v2_pb2.ModelInferRequest,
+    param_name: str,
+) -> bool | None:
+    parsed = _parse_optional_parameter_bool(request, param_name)
+    if parsed is not None:
+        return parsed
+    raw = _parse_optional_parameter_string(request, param_name)
+    if raw is None:
+        return None
+    try:
+        decoded = json.loads(raw)
+    except Exception:
+        return None
+    if type(decoded) is list and decoded:
+        return _parse_optional_bool(decoded[0])
+    return None
+
+
 def parse_ds_header_attributes(
     request: predict_v2_pb2.ModelInferRequest,
 ) -> dict[str, Any]:
@@ -546,7 +565,10 @@ def _parse_guided_json_response_format(value: Any) -> dict[str, Any] | None:
 
 
 def _decode_structural_tag_payload(
-    value: Any, field_name: str
+    value: Any,
+    field_name: str,
+    *,
+    adapt_tool_call_wrapper: bool = True,
 ) -> dict[str, Any] | None:
     if value is None:
         return None
@@ -569,13 +591,15 @@ def _decode_structural_tag_payload(
         validate_structural_tag_shape(value, field_name)
     except DashScStructuralTagError as e:
         raise DashScParameterError(str(e)) from None
-    return adapt_dashscope_tool_call_wrapper_to_tag(value)
+    if adapt_tool_call_wrapper:
+        return adapt_dashscope_tool_call_wrapper_to_tag(value)
+    return value
 
 
 def _parse_grammar_controls(
     request: predict_v2_pb2.ModelInferRequest,
     ds_attrs: dict[str, Any] | None = None,
-) -> tuple[str | None, bool, str | None]:
+) -> tuple[str | None, bool, str | None, bool, str]:
     response_format = _parse_optional_parameter_string(request, "response_format")
     guided_json = _parse_optional_parameter_string(request, "guided_json")
     json_format_value = _parse_optional_parameter_bool(request, "json_format")
@@ -600,21 +624,40 @@ def _parse_grammar_controls(
             _lookup_ds_request_control(ds_attrs, "json_format")
         )
 
-    raw_structural_tag = _parse_optional_parameter_string(
-        request, "tool_call_structural_tag"
+    raw_unified_structural_tag = _parse_optional_parameter_string(
+        request, "unified_structural_tag"
     )
-    if raw_structural_tag is None:
-        raw_structural_tag = _parse_optional_parameter_string(request, "structural_tag")
-    if raw_structural_tag is None:
-        raw_structural_tag = _lookup_ds_request_control(
-            ds_attrs, "tool_call_structural_tag"
+    structural_tag_field_name = "tool_call_structural_tag"
+    structural_tag: dict[str, Any] | None = None
+    if raw_unified_structural_tag is not None:
+        structural_tag = _decode_structural_tag_payload(
+            raw_unified_structural_tag,
+            "unified_structural_tag",
+            adapt_tool_call_wrapper=False,
         )
-    if raw_structural_tag is None:
-        raw_structural_tag = _lookup_ds_request_control(ds_attrs, "structural_tag")
+        if structural_tag is not None:
+            structural_tag_field_name = "unified_structural_tag"
+            response_format = None
+            json_format_value = False
 
-    structural_tag = _decode_structural_tag_payload(
-        raw_structural_tag, "tool_call_structural_tag"
-    )
+    if structural_tag is None:
+        raw_structural_tag = _parse_optional_parameter_string(
+            request, "tool_call_structural_tag"
+        )
+        if raw_structural_tag is None:
+            raw_structural_tag = _parse_optional_parameter_string(
+                request, "structural_tag"
+            )
+        if raw_structural_tag is None:
+            raw_structural_tag = _lookup_ds_request_control(
+                ds_attrs, "tool_call_structural_tag"
+            )
+        if raw_structural_tag is None:
+            raw_structural_tag = _lookup_ds_request_control(ds_attrs, "structural_tag")
+
+        structural_tag = _decode_structural_tag_payload(
+            raw_structural_tag, "tool_call_structural_tag"
+        )
 
     if isinstance(response_format, dict):
         if response_format.get("type") == "structural_tag":
@@ -631,10 +674,19 @@ def _parse_grammar_controls(
                 structural_tag = response_structural_tag
             response_format = None
 
+    has_think_prefix = bool(
+        structural_tag is not None
+        and _parse_optional_parameter_bool_list(
+            request, "structural_tag_has_think_prefix"
+        )
+    )
+
     return (
         _jsonable_to_string(response_format),
         bool(json_format_value),
         _jsonable_to_string(structural_tag),
+        has_think_prefix,
+        structural_tag_field_name,
     )
 
 
@@ -767,6 +819,8 @@ class SamplingParams:
     response_format: str | None = None
     json_format: bool = False
     structural_tag: str | None = None
+    structural_tag_has_think_prefix: bool = False
+    structural_tag_field_name: str = "tool_call_structural_tag"
     logprobs: bool = False
     top_logprobs: int = 0
 
@@ -825,7 +879,9 @@ class SamplingParams:
         return GenerateConfig(
             max_new_tokens=backend_max_new_tokens,
             can_use_pd_separation=(
-                request_controls.can_use_pd_separation if request_controls is not None else True
+                request_controls.can_use_pd_separation
+                if request_controls is not None
+                else True
             ),
             num_return_sequences=self.num_return_sequences,
             top_k=self.top_k,
@@ -1027,9 +1083,13 @@ def parse_sampling_params(
     if sw is not None:
         stop_words_list = sw
 
-    response_format, json_format, structural_tag = _parse_grammar_controls(
-        request, ds_attrs
-    )
+    (
+        response_format,
+        json_format,
+        structural_tag,
+        structural_tag_has_think_prefix,
+        structural_tag_field_name,
+    ) = _parse_grammar_controls(request, ds_attrs)
 
     return SamplingParams(
         max_new_tokens=max_new_tokens,
@@ -1049,6 +1109,8 @@ def parse_sampling_params(
         response_format=response_format,
         json_format=json_format,
         structural_tag=structural_tag,
+        structural_tag_has_think_prefix=structural_tag_has_think_prefix,
+        structural_tag_field_name=structural_tag_field_name,
         logprobs=bool(logprobs),
         top_logprobs=top_logprobs or 0,
     )

@@ -742,6 +742,8 @@ class GenerateConfig(BaseModel):
     def finalize_response_format(
         self,
         reasoning_format: Optional["ReasoningFormat"] = None,
+        *,
+        skip_reasoning_envelope: bool = False,
     ) -> Optional["GrammarConstraint"]:
         """Validate and install the one grammar constraint used by the engine.
 
@@ -752,7 +754,11 @@ class GenerateConfig(BaseModel):
         from rtp_llm.config.response_format_compiler import prepare_response_format
 
         self.validate()
-        return prepare_response_format(self, reasoning_format=reasoning_format)
+        return prepare_response_format(
+            self,
+            reasoning_format=reasoning_format,
+            skip_reasoning_envelope=skip_reasoning_envelope,
+        )
 
     def add_thinking_params(
         self,
@@ -892,11 +898,13 @@ class GenerateConfig(BaseModel):
             )
         if self.return_prompt_logits:
             raise FtRuntimeException(
-                ExceptionType.INVALID_PARAMS, "PD separation does not support prompt scoring"
+                ExceptionType.INVALID_PARAMS,
+                "PD separation does not support prompt scoring",
             )
         if self.max_new_tokens <= 1:
             raise FtRuntimeException(
-                ExceptionType.INVALID_PARAMS, "PD separation requires max_new_tokens > 1"
+                ExceptionType.INVALID_PARAMS,
+                "PD separation requires max_new_tokens > 1",
             )
         if not self.can_use_pd_separation:
             raise FtRuntimeException(
