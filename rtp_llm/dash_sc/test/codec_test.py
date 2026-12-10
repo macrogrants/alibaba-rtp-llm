@@ -989,6 +989,8 @@ class DashScGrpcRequestTest(TestCase):
                 "x-ds-request-priority": "10",
                 "user_id": "u1",
                 "x-dashscope-apikeyid": "ak1",
+                "x-dashscope-inner-expected-max-ttl": 15000,
+                "x-dashscope-inner-requestreadytime": "1700000000000",
             }
         )
         _add_tensor(req, "max_new_think_tokens", "INT32", [1], struct.pack("<i", 0))
@@ -999,7 +1001,13 @@ class DashScGrpcRequestTest(TestCase):
         self.assertEqual(op.timeout_ms, 1_800_000)
         self.assertEqual(op.traffic_reject_priority, 10)
         self.assertEqual(
-            op.request_headers, {"user_id": "u1", "x-dashscope-apikeyid": "ak1"}
+            op.request_headers,
+            {
+                "user_id": "u1",
+                "x-dashscope-apikeyid": "ak1",
+                "x-dashscope-inner-expected-max-ttl": "15000",
+                "x-dashscope-inner-requestreadytime": "1700000000000",
+            },
         )
 
     def test_parse_request_controls_enable_thinking_only_from_parameter(self) -> None:

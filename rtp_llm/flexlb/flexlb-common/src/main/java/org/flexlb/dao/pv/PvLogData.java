@@ -48,6 +48,15 @@ public class PvLogData {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private Long requestTimeMs;
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Long expectedMaxTtlMs;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Long requestReadyTimeMs;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean vitRouteOnly;
+
     private Response response;
     private String error;
     private boolean success;
@@ -130,6 +139,11 @@ public class PvLogData {
             this.seqLen = request.getSeqLen();
             this.encoderCacheHitLen = request.getEncoderCacheHitLen();
             this.requestTimeMs = request.getRequestTimeMs();
+            this.expectedMaxTtlMs =
+                    request.getExpectedMaxTtlMs() > 0L ? request.getExpectedMaxTtlMs() : null;
+            this.requestReadyTimeMs =
+                    request.getRequestReadyTimeMs() > 0L ? request.getRequestReadyTimeMs() : null;
+            this.vitRouteOnly = request.isVitRouteOnly() ? Boolean.TRUE : null;
         }
         this.requestBodyBytes = ctx.getRequestBodyBytes();
         this.decisionGroup = ctx.getDecisionGroup();

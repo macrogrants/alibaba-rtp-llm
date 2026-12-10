@@ -188,9 +188,13 @@ scheduling expiration from the public configuration:
 expires_at_ms = flexlb_admission_time_ms + scheduler.queueTimeoutMs
 ```
 
-The deadline covers queueing, routing, and delivery acknowledgement. Prompt
-length, priority, queue movement, generation replanning, and preemption never
-extend or
+The deadline covers queueing, routing, and delivery acknowledgement. When the
+upstream caller supplies a positive `expected_max_ttl_ms`
+(`x-dashscope-inner-expected-max-ttl`), FlexLB subtracts any elapsed time since
+`request_ready_time_ms` (`x-dashscope-inner-requestreadytime`, clamped to `>= 0`
+against clock skew) and takes `min` with the configured deadline, so upstream
+budgets can only tighten (never extend) the absolute expiration. Prompt length,
+priority, queue movement, generation replanning, and preemption never extend or
 multiply it. DIRECT does not queue and therefore does not apply a scheduling
 timeout. The caller's protobuf `generate_timeout` remains a transport/engine
 field and does not control FlexLB scheduling. Consequently there are no SLO

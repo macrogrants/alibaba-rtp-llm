@@ -181,7 +181,13 @@ public class BalanceContext {
             return schedulingMetadata.expiresAtMs();
         }
         if (config != null && config.isQueue()) {
-            return config.queueScheduler().resolveExpiresAtMs(startTime);
+            return request != null
+                    ? config.queueScheduler()
+                            .resolveExpiresAtMs(
+                                    startTime,
+                                    request.getExpectedMaxTtlMs(),
+                                    request.getRequestReadyTimeMs())
+                    : config.queueScheduler().resolveExpiresAtMs(startTime);
         }
         return Long.MAX_VALUE;
     }

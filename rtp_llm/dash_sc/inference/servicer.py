@@ -105,6 +105,8 @@ from rtp_llm.frontend.frontend_request_metrics import FrontendRequestMetrics
 from rtp_llm.frontend.request_id_generator import generate_request_id
 from rtp_llm.metrics import AccMetrics, kmonitor
 from rtp_llm.server.request_headers import (
+    EXPECTED_MAX_TTL_HEADER,
+    REQUEST_READY_TIME_HEADER,
     extract_correlation_request_id,
     extract_request_headers,
     extract_trace_id,
@@ -1603,6 +1605,8 @@ async def iter_real_model_stream_infer(
                     access_agg,
                 ),
             )
+            phase2_generate_input.headers.pop(EXPECTED_MAX_TTL_HEADER, None)
+            phase2_generate_input.headers.pop(REQUEST_READY_TIME_HEADER, None)
             logging.debug(
                 "[DashScGrpc] [%s] phase-2 generate_input: %s",
                 phase2_tag,

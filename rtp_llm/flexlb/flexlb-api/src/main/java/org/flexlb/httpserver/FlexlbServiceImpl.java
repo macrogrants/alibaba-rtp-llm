@@ -1460,13 +1460,16 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
             }
             request.setEncoderCacheHitLen(pb.getEncoderCacheHitLen());
         }
-        // Keep the wire values for transport compatibility and request
-        // observability. FlexLB scheduling expiration is owned by the QUEUE
-        // configuration below, not by the caller.
+        // Keep generate_timeout for transport compatibility and request
+        // observability; FlexLB scheduling expiration is owned by the QUEUE
+        // configuration below and may only be tightened (never extended) by
+        // upstream expected_max_ttl_ms / request_ready_time_ms.
         if (pb.getGenerateTimeout() > 0) {
             request.setGenerateTimeout(pb.getGenerateTimeout());
         }
         request.setRequestTimeMs(pb.getRequestTimeMs());
+        request.setExpectedMaxTtlMs(pb.getExpectedMaxTtlMs());
+        request.setRequestReadyTimeMs(pb.getRequestReadyTimeMs());
         request.setMaxNewTokens(pb.getMaxNewTokens());
         request.setNumBeams(pb.getNumBeams());
         request.setForceDisableSpRun(pb.getForceDisableSpRun());
@@ -1481,12 +1484,18 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         }
 
         // QUEUE owns one absolute scheduling deadline, measured from FlexLB
-        // admission through delivery acknowledgement. DIRECT never queues and
-        // therefore has no scheduling timeout. RequestRegistry separately installs
-        // inactivity tracking from requestLifecycle.request.timeoutMs in both modes.
+        // admission through delivery acknowledgement (or tightened by upstream
+        // expected_max_ttl_ms minus time elapsed since request_ready_time_ms).
+        // DIRECT never queues and therefore has no scheduling timeout.
+        // RequestRegistry separately installs inactivity tracking from
+        // requestLifecycle.request.timeoutMs in both modes.
         long requestExpiresAtMs =
                 config.isQueue()
-                        ? config.queueScheduler().resolveExpiresAtMs(ctx.getStartTime())
+                        ? config.queueScheduler()
+                                .resolveExpiresAtMs(
+                                        ctx.getStartTime(),
+                                        request.getExpectedMaxTtlMs(),
+                                        request.getRequestReadyTimeMs())
                         : Long.MAX_VALUE;
         int defaultPriority =
                 config.isPriorityOrdering()

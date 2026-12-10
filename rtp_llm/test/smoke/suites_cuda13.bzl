@@ -80,7 +80,11 @@ def cuda13_suites():
                 task_info="data/model/deepseek_v4/q_r_v4_flash_0731_pd_cp2ep2_dp2ep2_dspark_async_xgrammar_json_sm100_arm.json",
                 sleep_time_qr=10,
                 data=["//rtp_llm/flexlb:flexlb_jar", "//rtp_llm/flexlb:smoke_java_runtime"],
-                test_envs={"SMOKE_START_FLEXLB_MASTER": "1"},
+                test_envs={
+                    "SMOKE_START_FLEXLB_MASTER": "1",
+                    "SMOKE_FLEXLB_SCHEDULER_TYPE": "QUEUE",
+                    "SMOKE_FLEXLB_QUEUE_TIMEOUT_MS": "180000",
+                },
                 smoke_args={
                     "frontend": "--role_type FRONTEND --use_local 1 --warm_up 0 --act_type BF16 --max_seq_len 8192 --seq_size_per_block 256 --prefill_cp_size 2 --prefill_cp_kv_cache_sharded 1 --cp_rotate_method PREFILL_CP --think_mode 1",
                     # Leave enough KV space for HCA state and the 8K context after the CRC workspace.
@@ -230,9 +234,15 @@ def cuda13_suites():
         # same 476 GB checkpoint in parallel), which stretches the measured
         # solo cold run (~1777s) past 3600s; same cold-NAS-variance reason
         # v4_pro carries 3600 over the 1800 default.
-        test_envs = {"RTP_TEST_WATCHDOG_SECONDS": "5400"},
+        test_envs = {
+            "RTP_TEST_WATCHDOG_SECONDS": "5400",
+            "SMOKE_ASSERT_FLEXLB_TWO_ROUND_TTL": "1",
+        },
         data = [
             "//rtp_llm:sdk",
+            "//rtp_llm/flexlb:flexlb_jar",
+            "//rtp_llm/flexlb:smoke_java_runtime",
+            ":smoke_framework_srcs",
             "data/model/deepseek_v41/full_feature_cp2_dp2.json",
             "deepseek_v41_contract_test.py",
             "deepseek_v41_pd_contract_test.py",

@@ -324,9 +324,19 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
             return delegate;
         }
     
-@Override
+        @Override
         boolean hasBetterResidentPrefix(ScheduledRequest item, String policyGroup) {
             return requireBound().hasBetterResidentPrefix(item, policyGroup);
         }
-}
+
+        @Override
+        public Response routeVit(BalanceContext context) {
+            return requireBound().routeVit(context);
+        }
+
+        @Override
+        public boolean selectedVitIsValid(BalanceContext context) {
+            return requireBound().selectedVitIsValid(context);
+        }
+    }
 }

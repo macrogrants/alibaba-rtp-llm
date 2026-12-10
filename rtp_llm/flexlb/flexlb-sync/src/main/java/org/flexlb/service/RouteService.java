@@ -43,10 +43,7 @@ public class RouteService {
      */
     public CompletableFuture<Response> route(BalanceContext balanceContext) {
         if (balanceContext.getRequest() != null && balanceContext.getRequest().isVitRouteOnly()) {
-            return CompletableFuture.completedFuture(
-                    router == null
-                            ? Response.error(StrategyErrorType.NO_VIT_WORKER)
-                            : router.routeVit(balanceContext));
+            return CompletableFuture.completedFuture(routeVit(balanceContext));
         }
         // Reject stale metadata before the scheduler creates request lifecycle ownership.
         if (balanceContext.getRequest() != null
@@ -153,6 +150,16 @@ public class RouteService {
             balanceContext.setGenerateInputPb(null);
         }
         return submitScheduled(balanceContext);
+    }
+
+    private Response routeVit(BalanceContext balanceContext) {
+        if (RequestScheduler.isQueueDeadlineExpired(balanceContext)) {
+            return RequestScheduler.expiredVitResponse();
+        }
+        if (router == null) {
+            return Response.error(StrategyErrorType.NO_VIT_WORKER);
+        }
+        return router.routeVit(balanceContext);
     }
 
     private boolean hasValidGenerateInput(BalanceContext ctx) {

@@ -11,6 +11,7 @@ import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.VictimStage;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.SchedulingMetadata;
+import org.flexlb.dao.loadbalance.AdmissionRejectReason;
 import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.loadbalance.ServerStatus;
@@ -186,6 +187,42 @@ class RequestSchedulerTest {
                 verify(router).select(pd);
             }
             pdFuture.complete(new Response());
+        } finally {
+            scheduler.closePlacement();
+        }
+    }
+
+    @Test
+    void vitOnlyRejectsImmediatelyWhenQueueDeadlineAlreadyExpired() {
+        FlexlbConfig config = SchedulingTestConfig.batchConfig();
+        SchedulingTestConfig.useNonBatchDispatcher(config);
+        ConfigService service = mock(ConfigService.class);
+        when(service.loadBalanceConfig()).thenReturn(config);
+        DefaultRouter router = mockRouter();
+        RequestRegistry lifecycle = mock(RequestRegistry.class);
+        EndpointRegistry endpoints = mock(EndpointRegistry.class);
+        BalanceContext vision = RequestLifecycleTestSupport.context(config, 919L);
+        vision.getRequest().setVitRouteOnly(true);
+        vision.setSchedulingMetadata(
+                SchedulingMetadata.of(50, null, System.currentTimeMillis() - 100L, 50));
+        RequestScheduler scheduler =
+                new RequestScheduler(
+                        service,
+                        router,
+                        endpoints,
+                        mock(BatchSchedulerReporter.class),
+                        mock(EvictionManager.class),
+                        lifecycle,
+                        new PlacementAvailability());
+        try {
+            Response response = scheduler.submit(vision).join();
+            assertFalse(response.isSuccess());
+            assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response.getCode());
+            assertEquals(
+                    AdmissionRejectReason.RESOURCE_EXHAUSTED, response.getAdmissionRejectReason());
+            assertEquals(RoleType.VIT, response.getExhaustedRole());
+            verify(router, never()).routeVit(any());
+            verify(lifecycle, never()).register(any());
         } finally {
             scheduler.closePlacement();
         }

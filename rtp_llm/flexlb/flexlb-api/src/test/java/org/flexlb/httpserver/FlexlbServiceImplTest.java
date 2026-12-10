@@ -2462,6 +2462,58 @@ class FlexlbServiceImplTest {
     }
 
     @Test
+    void queueTimeoutIsTightenedByExpectedMaxTtlAndRequestReadyTime() {
+        FlexlbConfig queueConfig =
+                ConfigService.parse(
+                        """
+                {
+                  "scheduler":{"type":"QUEUE","queueTimeoutMs":60000,
+                    "ordering":{"type":"FIFO"}},
+                  "dispatcher":{"type":"NON_BATCH"},
+                  "requestLifecycle":{"request":{"timeoutMs":3600000},"decision":{"lifetime":2}}
+                }
+                """);
+        when(configService.loadBalanceConfig()).thenReturn(queueConfig);
+        when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
+        ArgumentCaptor<BalanceContext> context = ArgumentCaptor.forClass(BalanceContext.class);
+        Response response = new Response();
+        response.setSuccess(true);
+        response.setCode(200);
+        when(routeService.route(context.capture()))
+                .thenReturn(CompletableFuture.completedFuture(response));
+
+        long readyTimeMs = System.currentTimeMillis() - 1_500L;
+        service.schedule(
+                FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
+                        .setRequestIdStr("100003")
+                        .setExpectedMaxTtlMs(10_000L)
+                        .setRequestReadyTimeMs(readyTimeMs)
+                        .build(),
+                mock(StreamObserver.class));
+
+        BalanceContext captured = context.getValue();
+        assertEquals(10_000L, captured.getRequest().getExpectedMaxTtlMs());
+        assertEquals(readyTimeMs, captured.getRequest().getRequestReadyTimeMs());
+        assertEquals(readyTimeMs + 10_000L, captured.getRequestExpiresAtMs());
+
+        // Larger upstream expected TTL is still bounded by FlexLB's configured queueTimeoutMs.
+        ArgumentCaptor<BalanceContext> cappedContext = ArgumentCaptor.forClass(BalanceContext.class);
+        when(routeService.route(cappedContext.capture()))
+                .thenReturn(CompletableFuture.completedFuture(response));
+        long nowMs = System.currentTimeMillis();
+        service.schedule(
+                FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
+                        .setRequestIdStr("100004")
+                        .setExpectedMaxTtlMs(120_000L)
+                        .setRequestReadyTimeMs(nowMs - 500L)
+                        .build(),
+                mock(StreamObserver.class));
+
+        BalanceContext capped = cappedContext.getValue();
+        assertEquals(capped.getStartTime() + 60_000L, capped.getRequestExpiresAtMs());
+    }
+
+    @Test
     void directModeHasNoSchedulingTimeout() {
         FlexlbConfig directConfig =
                 ConfigService.parse(
@@ -2486,6 +2538,8 @@ class FlexlbServiceImplTest {
                         .setRequestIdStr("100002")
                         .setGenerateTimeout(1L)
                         .setRequestTimeMs(1L)
+                        .setExpectedMaxTtlMs(5_000L)
+                        .setRequestReadyTimeMs(System.currentTimeMillis())
                         .build(),
                 mock(StreamObserver.class));
 

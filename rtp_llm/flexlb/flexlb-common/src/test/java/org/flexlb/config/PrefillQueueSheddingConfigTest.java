@@ -130,4 +130,72 @@ class PrefillQueueSheddingConfigTest {
             assertThrows(RuntimeException.class, () -> ConfigTestFixtures.parse(prefix + invalid + "}}}"));
         }
     }
+
+    @Test void upstreamExpectedMaxTtlTightensDeadlineWithoutExtendingConfigTimeout() {
+        var config = parse("{\"maxWaitMs\":30000}");
+        SchedulerConfig scheduler = config.queueScheduler();
+        scheduler.setQueueTimeoutMs(60_000L);
+        long admissionMs = 10_000L;
+
+        // 1. Unset expectedMaxTtlMs leaves configured deadline unchanged.
+        assertEquals(40_000L, scheduler.resolveExpiresAtMs(admissionMs, 0L, 9_000L));
+        assertEquals(40_000L, scheduler.resolveExpiresAtMs(admissionMs, -100L, 9_000L));
+
+        // 2. Normal upstream gap: ready=8000, admission=10000 (gap=2000), ttl=10000 -> 18000.
+        assertEquals(18_000L, scheduler.resolveExpiresAtMs(admissionMs, 10_000L, 8_000L));
+
+        // 3. Upstream budget larger than configured timeout -> capped at admission + min(queueTimeout, maxWaitMs).
+        assertEquals(40_000L, scheduler.resolveExpiresAtMs(admissionMs, 50_000L, 9_000L));
+        scheduler.setQueueTimeoutMs(5_000L);
+        assertEquals(15_000L, scheduler.resolveExpiresAtMs(admissionMs, 50_000L, 9_000L));
+        scheduler.setQueueTimeoutMs(60_000L);
+
+        // 4. Already expired before FlexLB admission: ready=5000, ttl=3000 -> 8000 (positive, <= admission).
+        long expired = scheduler.resolveExpiresAtMs(admissionMs, 3_000L, 5_000L);
+        assertEquals(8_000L, expired);
+        assertTrue(expired > 0L && expired <= admissionMs);
+
+        // 5. Clock skew (ready > admission): gap clamped to 0 so clock skew cannot extend TTL.
+        assertEquals(20_000L, scheduler.resolveExpiresAtMs(admissionMs, 10_000L, 12_000L));
+
+        // 6. Missing requestReadyTimeMs (<= 0) with positive expectedMaxTtlMs treats gap as 0.
+        assertEquals(20_000L, scheduler.resolveExpiresAtMs(admissionMs, 10_000L, 0L));
+        assertEquals(20_000L, scheduler.resolveExpiresAtMs(admissionMs, 10_000L, -5L));
+
+        // 7. Overflow saturation.
+        assertEquals(Long.MAX_VALUE, scheduler.resolveExpiresAtMs(Long.MAX_VALUE - 5L, 10_000L, 0L));
+    }
+
+    @Test void smokeQueueNonBatchConfigPassesSchemaValidation() {
+        String smokeQueueJson = """
+                {
+                  "schemaVersion": 3,
+                  "requestLifecycle": {"request": {"timeoutMs": 180000}},
+                  "scheduler": {
+                    "type": "QUEUE",
+                    "queueTimeoutMs": 180000,
+                    "ordering": {"type": "PRIORITY"},
+                    "decision": {"type": "SINGLE"}
+                  },
+                  "dispatcher": {"type": "NON_BATCH"},
+                  "workerRegistry": {
+                    "health": {
+                      "statusPollIntervalMs": 50,
+                      "statusRpcTimeoutMs": 500,
+                      "statusStaleAfterMs": 10000
+                    },
+                    "cacheStatus": {
+                      "targetDiffSize": 30,
+                      "minRefreshIntervalMs": 50,
+                      "maxRefreshIntervalMs": 100
+                    }
+                  }
+                }
+                """;
+        FlexlbConfig parsed = ConfigService.parse(smokeQueueJson);
+        assertTrue(parsed.isQueue());
+        assertFalse(parsed.isDirect());
+        assertEquals(180_000L, parsed.queueScheduler().getQueueTimeoutMs());
+        assertEquals(DispatcherConfig.Type.NON_BATCH, parsed.getDispatcher().getType());
+    }
 }

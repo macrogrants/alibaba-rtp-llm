@@ -40,7 +40,11 @@ from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics
 from rtp_llm.server.host_service import HostService
 from rtp_llm.server.mm_cache_metadata import MAX_METADATA_BYTES, metadata_from_proto
-from rtp_llm.server.request_headers import dashscope_greennet_metadata
+from rtp_llm.server.request_headers import (
+    EXPECTED_MAX_TTL_HEADER,
+    REQUEST_READY_TIME_HEADER,
+    dashscope_greennet_metadata,
+)
 from rtp_llm.server.worker_status import _coerce_role_type
 from rtp_llm.telemetry import attributes as trace_attrs
 from rtp_llm.telemetry import start_client_span
@@ -407,6 +411,12 @@ class MasterClient:
         gc = input.generate_config
         api_key = self._extract_api_key(input)
         priority = self._extract_priority(input)
+        expected_max_ttl_ms = self._extract_positive_int_header(
+            input, EXPECTED_MAX_TTL_HEADER
+        )
+        request_ready_time_ms = self._extract_positive_int_header(
+            input, REQUEST_READY_TIME_HEADER
+        )
         request_pb = FlexlbScheduleRequestPB(
             request_id=request_id,
             block_cache_keys=block_cache_keys,
@@ -421,6 +431,10 @@ class MasterClient:
             cache_key_block_size=cache_key_block_size,
             priority=priority,
         )
+        if expected_max_ttl_ms > 0:
+            request_pb.expected_max_ttl_ms = expected_max_ttl_ms
+        if request_ready_time_ms > 0:
+            request_pb.request_ready_time_ms = request_ready_time_ms
         request_pb.cache_affinity_keys.extend(cache_affinity_keys or [])
         request_pb.vit_route_only = vit_only
         if selected_vit is not None:
@@ -605,6 +619,21 @@ class MasterClient:
             if qos_priority is not None and qos_priority > 0:
                 return qos_priority
         return 50
+
+    @staticmethod
+    def _extract_positive_int_header(input: GenerateInput, header_name: str) -> int:
+        """Extract a positive integer from GenerateInput.headers; returns 0 if unset."""
+        headers = input.headers
+        if not headers:
+            return 0
+        value = headers.get(header_name)
+        if value is None:
+            return 0
+        try:
+            parsed = int(str(value).strip())
+        except (TypeError, ValueError):
+            return 0
+        return parsed if parsed > 0 else 0
 
     async def get_vit_cache_metadata(
         self, address: RoleAddr, keys: List[str], input: Optional[GenerateInput] = None

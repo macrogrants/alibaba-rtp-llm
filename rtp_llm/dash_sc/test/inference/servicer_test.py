@@ -4582,6 +4582,92 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
             MasterClient._extract_priority(visitor.last_generate_input), 77
         )
 
+    async def test_expected_max_ttl_and_request_ready_time_propagated_and_cleared_on_phase2(
+        self,
+    ) -> None:
+        visitor = _FakeVisitor(_FakeAsyncStream([]))
+        servicer = DashScInferenceServicer(backend_visitor=visitor)
+        context = MagicMock()
+        context.invocation_metadata.return_value = (
+            ("x-dashscope-inner-expected-max-ttl", "12000"),
+        )
+        request = self._valid_infer_request()
+        request.parameters["ds_header_attributes"].string_param = json.dumps(
+            {
+                "x-dashscope-inner-expected-max-ttl": "20000",
+                "x-dashscope-inner-requestreadytime": 1700000000123,
+            }
+        )
+
+        await _drain(servicer.ModelStreamInfer(_areq_iter([request]), context))
+
+        self.assertIsNotNone(visitor.last_generate_input)
+        # invocation_metadata overrides ds_header_attributes, mirroring _make_generate_input.
+        self.assertEqual(
+            visitor.last_generate_input.headers.get("x-dashscope-inner-expected-max-ttl"),
+            "12000",
+        )
+        self.assertEqual(
+            visitor.last_generate_input.headers.get("x-dashscope-inner-requestreadytime"),
+            "1700000000123",
+        )
+
+        # Phase 2 must clear expected-max-ttl / requestreadytime headers so thinking
+        # continuation after admission does not fail mid-stream.
+        tok = _dsv4_tokenizer()
+        env_cfg = _GenerateEnvCfg()
+        phase1 = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([10, 1], dtype=torch.int32),
+                    finished=False,
+                )
+            ]
+        )
+        phase2 = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([20, 21], dtype=torch.int32),
+                    finished=True,
+                )
+            ]
+        )
+        phase2_visitor = _MultiStreamVisitor(
+            [_FakeAsyncStream([phase1]), _FakeAsyncStream([phase2])]
+        )
+        req = predict_v2_pb2.ModelInferRequest(id="trace-ttl-phase2", model_name="m")
+        await _drain(
+            iter_real_model_stream_infer(
+                req,
+                [7, 8, 128821],
+                SamplingParams(),
+                DashScRequestControls(
+                    enable_thinking=True,
+                    request_headers={
+                        "x-dashscope-inner-expected-max-ttl": "15000",
+                        "x-dashscope-inner-requestreadytime": "1700000000500",
+                    },
+                ),
+                phase2_visitor,
+                rtp_llm_request_id=101,
+                echo_prefix_ids=[128821, 198],
+                tokenizer=tok,
+                generate_env_config=env_cfg,
+                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+                phase2_request_id_factory=lambda: 202,
+            )
+        )
+        self.assertEqual(phase2_visitor.enqueue_called, 2)
+        p1, p2 = phase2_visitor.generate_inputs
+        self.assertEqual(
+            p1.headers.get("x-dashscope-inner-expected-max-ttl"), "15000"
+        )
+        self.assertEqual(
+            p1.headers.get("x-dashscope-inner-requestreadytime"), "1700000000500"
+        )
+        self.assertNotIn("x-dashscope-inner-expected-max-ttl", p2.headers)
+        self.assertNotIn("x-dashscope-inner-requestreadytime", p2.headers)
+
     async def test_extract_priority_fallback_to_qos_priority(self) -> None:
         """When GenerateInput.headers is empty (e.g. after IPC),
         _extract_priority must fall back to generate_config.qos_priority."""

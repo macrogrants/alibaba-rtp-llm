@@ -1125,6 +1125,8 @@ def parse_request_controls(
         "x-dashscope-service",
         "x-dashscope-apikeyid",
         "x-dashscope-inner-qos-level",
+        "x-dashscope-inner-expected-max-ttl",
+        "x-dashscope-inner-requestreadytime",
     ):
         value = _normalize_non_empty_str(ds_attrs.get(header_name))
         if value is not None:

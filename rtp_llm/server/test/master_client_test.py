@@ -419,6 +419,62 @@ class MasterClientBatchPayloadTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(response.is_ok)
         self.assertEqual(client.calls[0]["request_pb"].priority, 50)
 
+    async def test_schedule_payload_expected_max_ttl_and_ready_time_from_headers(self):
+        client = _CaptureMasterClient()
+        input_obj = _FakeInput(
+            headers={
+                "x-dashscope-inner-expected-max-ttl": "15000",
+                "x-dashscope-inner-requestreadytime": "1700000000000",
+            }
+        )
+        input_obj.generate_config.ttft_timeout_ms = 60000
+
+        await client.get_backend_role_addrs(
+            block_cache_keys=[1],
+            cache_key_block_size=1024,
+            input=input_obj,
+            request_id=104,
+            input_pb_factory=_FakeInputPB,
+        )
+
+        call = client.calls[0]
+        self.assertEqual(call["request_pb"].expected_max_ttl_ms, 15000)
+        self.assertEqual(call["request_pb"].request_ready_time_ms, 1700000000000)
+        # gRPC client timeout must not be shortened by expected_max_ttl_ms.
+        self.assertEqual(call["timeout_s"], 60.0)
+
+    async def test_schedule_payload_expected_max_ttl_validation(self):
+        client = _CaptureMasterClient()
+        empty_input = _FakeInput(headers={})
+
+        await client.get_backend_role_addrs(
+            block_cache_keys=[1],
+            cache_key_block_size=1024,
+            input=empty_input,
+            request_id=105,
+            input_pb_factory=_FakeInputPB,
+        )
+
+        self.assertEqual(client.calls[0]["request_pb"].expected_max_ttl_ms, 0)
+        self.assertEqual(client.calls[0]["request_pb"].request_ready_time_ms, 0)
+
+        invalid_input = _FakeInput(
+            headers={
+                "x-dashscope-inner-expected-max-ttl": "-5",
+                "x-dashscope-inner-requestreadytime": "not-a-number",
+            }
+        )
+        await client.get_backend_role_addrs(
+            block_cache_keys=[1],
+            cache_key_block_size=1024,
+            input=invalid_input,
+            request_id=106,
+            input_pb_factory=_FakeInputPB,
+        )
+
+        self.assertEqual(client.calls[1]["request_pb"].expected_max_ttl_ms, 0)
+        self.assertEqual(client.calls[1]["request_pb"].request_ready_time_ms, 0)
+
     async def test_schedule_deadline_does_not_retry_slave(self):
         client = _DeadlineMasterClient()
 

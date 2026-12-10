@@ -87,7 +87,7 @@ public final class RequestScheduler {
         // Vision lookup owns no request generation, admission, queue or KV reservation.
         if (context.getRequest().isVitRouteOnly()) {
             CompletableFuture<Response> future =
-                    CompletableFuture.completedFuture(router.routeVit(context));
+                    CompletableFuture.completedFuture(routeVit(context));
             context.setFuture(future);
             return future;
         }
@@ -210,6 +210,26 @@ public final class RequestScheduler {
                             StrategyErrorType.DISPATCH_FAILED,
                             "Encoder queue submission failed: " + failure.getMessage()));
         }
+    }
+
+    private Response routeVit(BalanceContext context) {
+        if (isQueueDeadlineExpired(context)) {
+            return expiredVitResponse();
+        }
+        return router.routeVit(context);
+    }
+
+    public static boolean isQueueDeadlineExpired(BalanceContext context) {
+        return context.getConfig() != null
+                && context.getConfig().isQueue()
+                && context.requestExpired(System.currentTimeMillis());
+    }
+
+    public static Response expiredVitResponse() {
+        return error(
+                        StrategyErrorType.RESOURCE_EXHAUSTED,
+                        "request scheduling deadline has expired before placement")
+                .withExhaustedRole(RoleType.VIT);
     }
 
     private static Response error(StrategyErrorType type, String detail) {

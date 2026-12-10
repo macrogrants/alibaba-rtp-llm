@@ -38,6 +38,8 @@ import org.flexlb.dao.master.WorkerStatusResponse;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.enums.TaskPhase;
 import org.flexlb.metric.NoOpFlexMonitor;
+import org.flexlb.service.VitCacheDirectory;
+import org.flexlb.service.VitCacheSelector;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.service.monitor.RequestSchedulerReporter;
@@ -771,7 +773,7 @@ class TransientCapacityQueueContractTest {
             WorkerStatus.PreparedStatus prepared =
                     status.prepareNewStatus(status.freezeStatusResponse(response));
             WorkerEndpoint endpoint =
-                    registry.publishPreparedEndpoint(status.getLogicalIpPort(), status, prepared)
+                    registry.publishPreparedEndpoint(status.routingAddress(), status, prepared)
                             .endpoint();
             status.recordSuccessfulPoll(true);
             return endpoint;
@@ -819,14 +821,26 @@ class TransientCapacityQueueContractTest {
     }
 
     private static ModelMetaConfig modelMeta(boolean prefillFirst) {
-        List<RoleType> roles =
-                prefillFirst
-                        ? List.of(RoleType.PREFILL, RoleType.DECODE)
-                        : List.of(RoleType.DECODE, RoleType.PREFILL);
+        return modelMeta(prefillFirst, false);
+    }
+
+    private static ModelMetaConfig modelMeta(boolean prefillFirst, boolean withVit) {
+        List<RoleType> roles = new ArrayList<>();
+        if (prefillFirst) {
+            roles.add(RoleType.PREFILL);
+            roles.add(RoleType.DECODE);
+        } else {
+            roles.add(RoleType.DECODE);
+            roles.add(RoleType.PREFILL);
+        }
+        if (withVit) {
+            roles.add(RoleType.VIT);
+        }
+        List<RoleType> fixed = List.copyOf(roles);
         return new ModelMetaConfig() {
             @Override
             public List<RoleType> requiredRoles() {
-                return roles;
+                return fixed;
             }
         };
     }
@@ -971,6 +985,15 @@ class TransientCapacityQueueContractTest {
                 FlexlbConfig config,
                 boolean prefillFirst,
                 CacheAwareService cache) {
+            this(saturatedRole, config, prefillFirst, cache, false);
+        }
+
+        private Fixture(
+                RoleType saturatedRole,
+                FlexlbConfig config,
+                boolean prefillFirst,
+                CacheAwareService cache,
+                boolean withVit) {
             this.saturatedRole = saturatedRole;
             this.config = config;
             this.cache = cache;
@@ -1014,6 +1037,11 @@ class TransientCapacityQueueContractTest {
             } else if (saturatedRole == RoleType.DECODE) {
                 runtime.applyStatus(decodeStatus, statusResponse(RoleType.DECODE, 2L, true));
             }
+            if (withVit) {
+                WorkerStatus vitStatus = initializedStatus(RoleType.VIT, "127.0.0.1", 18_082);
+                publishEndpoint(
+                        runtime.endpointRegistry(), RoleType.VIT, "127.0.0.1:18082", vitStatus);
+            }
 
             WorkerDirectory workers = new WorkerDirectory(runtime.endpointRegistry());
             CostBasedPrefillStrategy prefillSelector =
@@ -1021,15 +1049,25 @@ class TransientCapacityQueueContractTest {
             DecodeSelector decodeSelector = new DecodeSelector(workers);
             runtime.placementAvailability()
                     .addListener(event -> metrics.recordPlacementWakeup(event.key()));
-            runtime.bindRouter(
-                    new RecordingRouter(
-                            new DefaultRouter(
-                                    prefillSelector,
-                                    decodeSelector,
-                                    new RandomStrategy(workers), mock(EncoderStrategy.class),
-                                    configService,
-                                    modelMeta(prefillFirst)),
-                            metrics));
+            DefaultRouter delegateRouter =
+                    new DefaultRouter(
+                            prefillSelector,
+                            decodeSelector,
+                            new RandomStrategy(workers),
+                            mock(EncoderStrategy.class),
+                            configService,
+                            modelMeta(prefillFirst, withVit));
+            if (withVit) {
+                VitCacheDirectory vitDirectory =
+                        new VitCacheDirectory(
+                                workers,
+                                mock(org.flexlb.engine.grpc.client.EngineGrpcClient.class),
+                                mock(org.flexlb.consistency.LBStatusConsistencyService.class));
+                VitCacheSelector vitSelector =
+                        new VitCacheSelector(vitDirectory, workers, new NoOpFlexMonitor());
+                ReflectionTestUtils.setField(delegateRouter, "vitCacheSelector", vitSelector);
+            }
+            runtime.bindRouter(new RecordingRouter(delegateRouter, metrics));
         }
 
         @Override
@@ -1196,11 +1234,21 @@ class TransientCapacityQueueContractTest {
             }
         }
 
-@Override
+        @Override
         boolean hasBetterResidentPrefix(ScheduledRequest item, String group) {
             return delegate.hasBetterResidentPrefix(item, group);
         }
-}
+
+        @Override
+        public Response routeVit(BalanceContext context) {
+            return delegate.routeVit(context);
+        }
+
+        @Override
+        public boolean selectedVitIsValid(BalanceContext context) {
+            return delegate.selectedVitIsValid(context);
+        }
+    }
 
     /**
      * Collects placement attempts, wakeups and latency samples for capacity-release scenarios.
@@ -2128,6 +2176,204 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
                         fixture.submission.requestIds());
             }
             assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    void upstreamExpectedMaxTtlRejectsAlreadyExpiredAndExpiresQueuedEarly() throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setQueueTimeoutMs(60_000L);
+        try (Fixture fixture = new Fixture(RoleType.DECODE, config)) {
+            // Saturate Decode so queued requests wait in the scheduler.
+            var occupant = fixture.runtime.scheduler().submit(fixture.context(997_001L, 50, 512L));
+            awaitDecodeBlockedQueue(fixture, "997001");
+
+            // 1. Already expired before admission (readyTime + expectedMaxTtl <= now).
+            BalanceContext expiredContext = fixture.context(997_002L, 50, 512L);
+            expiredContext.getRequest().setExpectedMaxTtlMs(1_000L);
+            expiredContext
+                    .getRequest()
+                    .setRequestReadyTimeMs(System.currentTimeMillis() - 2_000L);
+            expiredContext.setSchedulingMetadata(
+                    SchedulingMetadata.of(
+                            50,
+                            null,
+                            config.queueScheduler()
+                                    .resolveExpiresAtMs(
+                                            expiredContext.getStartTime(),
+                                            expiredContext.getRequest().getExpectedMaxTtlMs(),
+                                            expiredContext.getRequest().getRequestReadyTimeMs()),
+                            50));
+            Response expiredResponse =
+                    fixture.runtime.scheduler().submit(expiredContext).get(2, TimeUnit.SECONDS);
+            assertFalse(expiredResponse.isSuccess());
+            assertEquals(
+                    org.flexlb.dao.loadbalance.StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
+                    expiredResponse.getCode());
+            assertEquals(
+                    org.flexlb.dao.loadbalance.AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                    expiredResponse.getAdmissionRejectReason());
+
+            // 2. Short remaining TTL expires while queued well before 60s queueTimeoutMs.
+            BalanceContext shortTtlContext = fixture.context(997_003L, 50, 512L);
+            shortTtlContext.getRequest().setExpectedMaxTtlMs(600L);
+            shortTtlContext
+                    .getRequest()
+                    .setRequestReadyTimeMs(System.currentTimeMillis() - 450L);
+            shortTtlContext.setSchedulingMetadata(
+                    SchedulingMetadata.of(
+                            50,
+                            null,
+                            config.queueScheduler()
+                                    .resolveExpiresAtMs(
+                                            shortTtlContext.getStartTime(),
+                                            shortTtlContext.getRequest().getExpectedMaxTtlMs(),
+                                            shortTtlContext.getRequest().getRequestReadyTimeMs()),
+                            50));
+            Response queuedExpiredResponse =
+                    fixture.runtime.scheduler().submit(shortTtlContext).get(2, TimeUnit.SECONDS);
+            assertFalse(queuedExpiredResponse.isSuccess());
+            assertEquals(
+                    org.flexlb.dao.loadbalance.StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
+                    queuedExpiredResponse.getCode());
+            assertEquals(
+                    org.flexlb.dao.loadbalance.AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                    queuedExpiredResponse.getAdmissionRejectReason());
+
+            fixture.runtime.scheduler().cancelRequest("997001", 0L, CancelReason.CLIENT_CANCELLED);
+            assertFalse(occupant.get(2, TimeUnit.SECONDS).isSuccess());
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    void twoRoundVitAndPdSchedulingHonorsUpstreamExpectedMaxTtl() throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setQueueTimeoutMs(60_000L);
+        try (Fixture fixture =
+                new Fixture(RoleType.DECODE, config, false, noOpCacheAwareService(), true)) {
+            // 1. Generous TTL: Round 1 ViT and Round 2 PD both succeed when Decode is free.
+            fixture.releaseCapacity();
+            long generousNowMs = System.currentTimeMillis();
+            BalanceContext round1Normal = fixture.context(997_101L, 50, 512L);
+            round1Normal.getRequest().setVitRouteOnly(true);
+            round1Normal.getRequest().setCacheAffinityKeys(List.of());
+            round1Normal.getRequest().setExpectedMaxTtlMs(30_000L);
+            round1Normal.getRequest().setRequestReadyTimeMs(generousNowMs);
+            round1Normal.setSchedulingMetadata(
+                    SchedulingMetadata.of(
+                            50,
+                            null,
+                            config.queueScheduler()
+                                    .resolveExpiresAtMs(
+                                            round1Normal.getStartTime(), 30_000L, generousNowMs),
+                            50));
+            Response round1Ok =
+                    fixture.runtime.scheduler().submit(round1Normal).get(2, TimeUnit.SECONDS);
+            assertTrue(round1Ok.isSuccess());
+            assertEquals(1, round1Ok.getServerStatus().size());
+            assertEquals(RoleType.VIT, round1Ok.getServerStatus().getFirst().getRole());
+
+            BalanceContext round2Normal = fixture.context(997_101L, 50, 512L);
+            round2Normal.getRequest().setSelectedVit(round1Ok.getServerStatus().getFirst());
+            round2Normal.getRequest().setExpectedMaxTtlMs(30_000L);
+            round2Normal.getRequest().setRequestReadyTimeMs(generousNowMs);
+            round2Normal.setSchedulingMetadata(
+                    SchedulingMetadata.of(
+                            50,
+                            null,
+                            config.queueScheduler()
+                                    .resolveExpiresAtMs(
+                                            round2Normal.getStartTime(), 30_000L, generousNowMs),
+                            50));
+            Response round2Ok =
+                    fixture.runtime.scheduler().submit(round2Normal).get(2, TimeUnit.SECONDS);
+            assertTrue(round2Ok.isSuccess());
+            assertTrue(
+                    round2Ok.getServerStatus().stream()
+                            .anyMatch(status -> status.getRole() == RoleType.VIT));
+            assertTrue(
+                    round2Ok.getServerStatus().stream()
+                            .anyMatch(status -> status.getRole() == RoleType.PREFILL));
+            assertTrue(
+                    round2Ok.getServerStatus().stream()
+                            .anyMatch(status -> status.getRole() == RoleType.DECODE));
+
+            // 2. Extreme expired TTL: Round 1 ViT terminates immediately before Round 2.
+            long expiredReadyMs = System.currentTimeMillis() - 5_000L;
+            BalanceContext round1Expired = fixture.context(997_102L, 50, 512L);
+            round1Expired.getRequest().setVitRouteOnly(true);
+            round1Expired.getRequest().setCacheAffinityKeys(List.of());
+            round1Expired.getRequest().setExpectedMaxTtlMs(1L);
+            round1Expired.getRequest().setRequestReadyTimeMs(expiredReadyMs);
+            round1Expired.setSchedulingMetadata(
+                    SchedulingMetadata.of(
+                            50,
+                            null,
+                            config.queueScheduler()
+                                    .resolveExpiresAtMs(
+                                            round1Expired.getStartTime(), 1L, expiredReadyMs),
+                            50));
+            Response expiredResponse =
+                    fixture.runtime.scheduler().submit(round1Expired).get(2, TimeUnit.SECONDS);
+            assertFalse(expiredResponse.isSuccess());
+            assertEquals(
+                    org.flexlb.dao.loadbalance.StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
+                    expiredResponse.getCode());
+            assertEquals(
+                    org.flexlb.dao.loadbalance.AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                    expiredResponse.getAdmissionRejectReason());
+            assertEquals(RoleType.VIT, expiredResponse.getExhaustedRole());
+
+            // 3. Saturate Decode: Round 1 ViT passes, Round 2 PD enters queue and expires early.
+            fixture.runtime.applyStatus(
+                    fixture.decodeStatus, statusResponse(RoleType.DECODE, 4L, true));
+            var occupant = fixture.runtime.scheduler().submit(fixture.context(997_103L, 50, 512L));
+            awaitDecodeBlockedQueue(fixture, "997103");
+
+            long shortReadyMs = System.currentTimeMillis() - 450L;
+            BalanceContext round1Short = fixture.context(997_104L, 50, 512L);
+            round1Short.getRequest().setVitRouteOnly(true);
+            round1Short.getRequest().setCacheAffinityKeys(List.of());
+            round1Short.getRequest().setExpectedMaxTtlMs(600L);
+            round1Short.getRequest().setRequestReadyTimeMs(shortReadyMs);
+            round1Short.setSchedulingMetadata(
+                    SchedulingMetadata.of(
+                            50,
+                            null,
+                            config.queueScheduler()
+                                    .resolveExpiresAtMs(
+                                            round1Short.getStartTime(), 600L, shortReadyMs),
+                            50));
+            Response round1ShortOk =
+                    fixture.runtime.scheduler().submit(round1Short).get(2, TimeUnit.SECONDS);
+            assertTrue(round1ShortOk.isSuccess());
+
+            BalanceContext round2Short = fixture.context(997_104L, 50, 512L);
+            round2Short.getRequest().setSelectedVit(round1ShortOk.getServerStatus().getFirst());
+            round2Short.getRequest().setExpectedMaxTtlMs(600L);
+            round2Short.getRequest().setRequestReadyTimeMs(shortReadyMs);
+            round2Short.setSchedulingMetadata(
+                    SchedulingMetadata.of(
+                            50,
+                            null,
+                            config.queueScheduler()
+                                    .resolveExpiresAtMs(
+                                            round2Short.getStartTime(), 600L, shortReadyMs),
+                            50));
+            Response round2Expired =
+                    fixture.runtime.scheduler().submit(round2Short).get(2, TimeUnit.SECONDS);
+            assertFalse(round2Expired.isSuccess());
+            assertEquals(
+                    org.flexlb.dao.loadbalance.StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
+                    round2Expired.getCode());
+            assertEquals(
+                    org.flexlb.dao.loadbalance.AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                    round2Expired.getAdmissionRejectReason());
+
+            fixture.runtime.scheduler().cancelRequest("997103", 0L, CancelReason.CLIENT_CANCELLED);
+            assertFalse(occupant.get(2, TimeUnit.SECONDS).isSuccess());
         }
     }
 

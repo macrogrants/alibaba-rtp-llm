@@ -2405,6 +2405,85 @@
           "decode_total_reuse_len": 0
         }
       }
+    },
+    {
+      "endpoint": "/__dash_sc_grpc__",
+      "case_name": "dash_sc_generous_ttl_normal",
+      "query": {
+        "prompt": "The capital of France is",
+        "generate_config": {
+          "max_new_tokens": 16,
+          "top_k": 1,
+          "top_p": 1.0,
+          "temperature": 0.0
+        },
+        "enable_thinking": false,
+        "grpc_timeout_seconds": 600,
+        "stop_when_requirements_met": false,
+        "yield_generator": true,
+        "ds_header_attributes": {
+          "x-dashscope-inner-qos-level": "50",
+          "x-dashscope-inner-expected-max-ttl": "60000",
+          "x-dashscope-inner-requestreadytime": "$NOW_MS"
+        }
+      },
+      "result": {
+        "min_generated_ids": 1
+      }
+    },
+    {
+      "endpoint": "/__dash_sc_grpc__",
+      "case_name": "dash_sc_extreme_ttl_early_reject_high_qos",
+      "query": {
+        "prompt": "Hello world",
+        "generate_config": {
+          "max_new_tokens": 16,
+          "top_k": 1,
+          "top_p": 1.0,
+          "temperature": 0.0
+        },
+        "enable_thinking": false,
+        "grpc_timeout_seconds": 60,
+        "stop_when_requirements_met": false,
+        "yield_generator": true,
+        "ds_header_attributes": {
+          "x-dashscope-inner-qos-level": "50",
+          "x-dashscope-inner-expected-max-ttl": "1",
+          "x-dashscope-inner-requestreadytime": "$NOW_MS-5000"
+        }
+      },
+      "result": {
+        "expected_status_code": 429,
+        "expected_status_name": "Throttling.ResourceExhausted",
+        "max_elapsed_seconds": 10.0
+      }
+    },
+    {
+      "endpoint": "/__dash_sc_grpc__",
+      "case_name": "dash_sc_extreme_ttl_early_reject_low_qos",
+      "query": {
+        "prompt": "Hello world again",
+        "generate_config": {
+          "max_new_tokens": 16,
+          "top_k": 1,
+          "top_p": 1.0,
+          "temperature": 0.0
+        },
+        "enable_thinking": false,
+        "grpc_timeout_seconds": 60,
+        "stop_when_requirements_met": false,
+        "yield_generator": true,
+        "ds_header_attributes": {
+          "x-dashscope-inner-qos-level": "49",
+          "x-dashscope-inner-expected-max-ttl": "1",
+          "x-dashscope-inner-requestreadytime": "$NOW_MS-5000"
+        }
+      },
+      "result": {
+        "expected_status_code": 429,
+        "expected_status_name": "Throttling.ServiceOverloaded",
+        "max_elapsed_seconds": 10.0
+      }
     }
   ]
 }
