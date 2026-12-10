@@ -7,6 +7,9 @@ from typing import Any, Optional
 
 import torch
 
+
+from rtp_llm.models_py.utils.flash_mla_legacy import is_missing_libcuda_error
+
 _FLASH_MLA_AVAILABLE = False
 try:
     if torch.version.cuda and tuple(map(int, torch.version.cuda.split(".")[:2])) >= (
@@ -18,9 +21,16 @@ try:
         )
 
         _FLASH_MLA_AVAILABLE = True
-except (ImportError, ValueError) as e:
+except (ImportError, AttributeError, ValueError) as e:
     get_mla_metadata = None  # type: ignore[assignment]
     logging.warning("[dsv4-fp8] flash_mla wheel unavailable (%s)", e)
+except OSError as e:
+    if not is_missing_libcuda_error(e):
+        raise
+    get_mla_metadata = None  # type: ignore[assignment]
+    logging.warning(
+        "[dsv4-fp8] flash_mla wheel unavailable without CUDA driver (%s)", e
+    )
 
 
 class SparseAttnV4DecodeFp8Op:

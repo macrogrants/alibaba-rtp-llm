@@ -8,6 +8,7 @@ from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.server_config_setup import set_parallelism_config
 from rtp_llm.ops import (
     NcclCommConfig,
+    ParallelismConfig,
     RoleType,
     SpeculativeType,
     TaskType,
@@ -389,6 +390,161 @@ class BackendManagerServiceStartTest(unittest.TestCase):
                 manager.start()
 
         create_engine.assert_not_called()
+
+    def test_start_rejects_kimi_k3_auto_moe_strategy_before_deepep_init(self):
+        for model_type in ("kimi_k3", "kimi_k31"):
+            with self.subTest(model_type=model_type):
+                manager, py_config, engine_config, _, engine = (
+                    self._manager_and_config()
+                )
+                parallel = ParallelismConfig()
+                parallel.world_size = parallel.tp_size = parallel.ep_size = 8
+                parallel.local_world_size = 8
+                parallel.role_type = RoleType.PDFUSION
+                py_config.parallelism_config = parallel
+                engine_config.parallelism_config = parallel
+                engine_config.collective_config = None
+                engine_config.runtime_config = SimpleNamespace(
+                    fifo_scheduler_config=SimpleNamespace(
+                        max_context_batch_size=1,
+                        max_batch_tokens_size=0,
+                        prefill_chunk_size=0,
+                    ),
+                    model_name="",
+                    use_batch_decode_scheduler=False,
+                )
+                engine_config.moe_config = SimpleNamespace(
+                    use_deepep_moe=True,
+                    use_all_gather=False,
+                    use_mori_ep=False,
+                    moe_strategy="auto",
+                )
+                model_config = SimpleNamespace(
+                    model_type=model_type,
+                    model_name=model_type,
+                    num_layers=2,
+                    max_seq_len=128,
+                    expert_num=8,
+                    task_type=TaskType.LANGUAGE_MODEL,
+                    attn_config=SimpleNamespace(tokens_per_block=16, is_causal=True),
+                )
+                with (
+                    patch(
+                        "rtp_llm.server.backend_manager.EngineConfig.create",
+                        return_value=engine_config,
+                    ),
+                    patch("rtp_llm.server.backend_manager.get_template_lifecycle"),
+                    patch("rtp_llm.server.backend_manager.init_distributed_environment"),
+                    patch(
+                        "rtp_llm.server.backend_manager.get_world_info",
+                        return_value=None,
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.create_model_config",
+                        return_value=model_config,
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.create_propose_model_config",
+                        return_value=None,
+                    ),
+                    patch(
+                        "rtp_llm.models_py.distributed.deepep_wrapper.init_deepep_wrapper"
+                    ) as init_deepep,
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.from_model_configs",
+                        return_value=engine,
+                    ) as create_engine,
+                ):
+                    manager.py_env_configs = py_config
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"{model_type} requires --moe_strategy mega_moe or mega_moe_se, "
+                        "got 'auto'",
+                    ):
+                        manager.start()
+
+                init_deepep.assert_not_called()
+                create_engine.assert_not_called()
+
+    def test_start_accepts_kimi_k3_mega_moe_strategies_and_keeps_other_models_unaffected(
+        self,
+    ):
+        cases = (
+            ("kimi_k31", "mega_moe", False),
+            ("kimi_k31", "mega_moe_se", False),
+            ("qwen_2", "auto", True),
+        )
+        for model_type, strategy, expect_deepep in cases:
+            with self.subTest(model_type=model_type, strategy=strategy):
+                manager, py_config, engine_config, _, engine = (
+                    self._manager_and_config()
+                )
+                parallel = ParallelismConfig()
+                parallel.world_size = parallel.tp_size = parallel.ep_size = 8
+                parallel.local_world_size = 8
+                parallel.role_type = RoleType.PDFUSION
+                py_config.parallelism_config = parallel
+                engine_config.parallelism_config = parallel
+                engine_config.collective_config = None
+                engine_config.runtime_config = SimpleNamespace(
+                    fifo_scheduler_config=SimpleNamespace(
+                        max_context_batch_size=1,
+                        max_batch_tokens_size=0,
+                        prefill_chunk_size=0,
+                    ),
+                    model_name="",
+                    use_batch_decode_scheduler=False,
+                )
+                engine_config.moe_config = SimpleNamespace(
+                    use_deepep_moe=True,
+                    use_all_gather=False,
+                    use_mori_ep=False,
+                    moe_strategy=strategy,
+                )
+                model_config = SimpleNamespace(
+                    model_type=model_type,
+                    model_name=model_type,
+                    num_layers=2,
+                    max_seq_len=128,
+                    expert_num=8,
+                    task_type=TaskType.LANGUAGE_MODEL,
+                    attn_config=SimpleNamespace(tokens_per_block=16, is_causal=True),
+                )
+                with (
+                    patch(
+                        "rtp_llm.server.backend_manager.EngineConfig.create",
+                        return_value=engine_config,
+                    ),
+                    patch("rtp_llm.server.backend_manager.get_template_lifecycle"),
+                    patch("rtp_llm.server.backend_manager.init_distributed_environment"),
+                    patch(
+                        "rtp_llm.server.backend_manager.get_world_info",
+                        return_value=None,
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.create_model_config",
+                        return_value=model_config,
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.create_propose_model_config",
+                        return_value=None,
+                    ),
+                    patch(
+                        "rtp_llm.models_py.distributed.deepep_wrapper.init_deepep_wrapper"
+                    ) as init_deepep,
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.from_model_configs",
+                        return_value=engine,
+                    ) as create_engine,
+                ):
+                    manager.py_env_configs = py_config
+                    manager.start()
+
+                if expect_deepep:
+                    init_deepep.assert_called_once_with(engine_config, model_config)
+                else:
+                    init_deepep.assert_not_called()
+                create_engine.assert_called_once()
 
 
 class BackendManagerGcHardeningTest(unittest.TestCase):

@@ -4,6 +4,15 @@ load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test", "cuda
 
 exports_files(["mega_moe_routed_only_execution_test.py"])
 
+py_test(
+    name = "mega_moe_situ_test",
+    srcs = ["mega_moe_situ_test.py"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+    ],
+)
+
 py_library(
     name = "fused_moe_executor_test_util",
     srcs = ["fused_moe_executor_test_util.py"],

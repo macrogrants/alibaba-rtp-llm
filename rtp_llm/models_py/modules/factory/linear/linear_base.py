@@ -25,6 +25,7 @@ class LinearBase(nn.Module, ABC):
     supports_prequantized_activation: ClassVar[bool] = False
     scale_ue8m0: bool = False
     fused_activation_quant_format: Optional[str] = None
+    dynamic_input_scale: bool = False
 
     @property
     def supports_output_rows(self) -> bool:

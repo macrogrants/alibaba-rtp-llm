@@ -245,6 +245,7 @@ def get_tool_choice_function_name(tool_choice: Optional[ToolChoice]) -> Optional
 
 class ThinkingConfig(BaseModel):
     type: Literal["enabled", "disabled"]
+    effort: Optional[Union[StrictInt, StrictStr]] = None
 
 
 class ChatCompletionRequest(BaseModel):

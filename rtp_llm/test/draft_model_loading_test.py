@@ -1,3 +1,4 @@
+import copy
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -63,10 +64,11 @@ class DraftModelLoadingTest(unittest.TestCase):
                     num_layers=12,
                     max_seq_len=128,
                     model_name="target",
+                    model_type="",
                     attn_config=SimpleNamespace(tokens_per_block=16, is_causal=True),
                     to_string=lambda: "target",
                 )
-                model_cls = MagicMock(__name__="TestTarget")
+                model_cls = MagicMock(spec=BaseModel, __name__="TestTarget")
                 model_cls._create_config.return_value = model
 
                 def apply_overrides(**kwargs):
@@ -118,7 +120,7 @@ class DraftModelLoadingTest(unittest.TestCase):
                     ckpt_path="draft",
                     tokenizer_path="",
                 )
-                model_cls = MagicMock()
+                model_cls = MagicMock(spec=BaseModel)
                 model_cls._create_config.return_value = draft
 
                 def check_draft_role(model_config, *_args, **_kwargs):
@@ -131,7 +133,10 @@ class DraftModelLoadingTest(unittest.TestCase):
                 model_cls._apply_kv_cache_config.side_effect = check_draft_role
                 model_cls._post_build_model_config.side_effect = check_draft_role
                 target_config = SimpleNamespace(
-                    num_layers=7, max_seq_len=128, eplb_config=SimpleNamespace()
+                    num_layers=7,
+                    max_seq_len=128,
+                    eplb_config=SimpleNamespace(),
+                    moe_prefill_max_tokens_per_rank=256,
                 )
                 with patch.object(
                     ModelFactory, "get_model_cls", return_value=model_cls
@@ -150,6 +155,7 @@ class DraftModelLoadingTest(unittest.TestCase):
                 self.assertIs(result, draft)
                 if sp_type == SpeculativeType.DSPARK:
                     self.assertIs(result.eplb_config, target_config.eplb_config)
+                self.assertEqual(result.moe_prefill_max_tokens_per_rank, 256)
                 check_draft_role(result)
                 build_config.assert_called_once()
                 model_cls._apply_kv_cache_config.assert_called_once()
@@ -204,9 +210,11 @@ class DraftModelLoadingTest(unittest.TestCase):
                         eplb_config=SimpleNamespace(),
                     )
                     draft_config = SimpleNamespace(
-                        model_type="test_draft", num_layers=2, is_mtp=True
+                        model_type="test_draft",
+                        num_layers=2,
+                        is_mtp=True,
                     )
-                    model_cls = MagicMock()
+                    model_cls = MagicMock(spec=BaseModel)
                     with patch.object(
                         ModelFactory, "get_model_cls", return_value=model_cls
                     ), patch("rtp_llm.model_factory.configure_warmup"):
@@ -233,6 +241,10 @@ class DraftModelLoadingTest(unittest.TestCase):
                     self.assertEqual(args["resident_weights_config"].verify, verify)
                     self.assertEqual(args["load_method"], expected_method)
                     self.assertIs(args["model_config"], draft_config)
+                    self.assertEqual(
+                        args["model_config"].gen_num_per_cycle,
+                        engine_config.sp_config.gen_num_per_cycle,
+                    )
                     self.assertEqual(
                         local_layer_range(draft_config, args["parallelism_config"]),
                         range(2),

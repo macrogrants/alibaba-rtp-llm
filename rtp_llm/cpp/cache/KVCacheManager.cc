@@ -1932,6 +1932,14 @@ std::shared_ptr<AsyncContext> KVCacheManager::asyncWriteBack(const BatchKVCacheR
         if (ready_units <= prompt_units) {
             return skip("no_complete_suffix");
         }
+        // Replay only materializes its current anchor; later LINEAR slots are not reusable checkpoints.
+        for (const auto& tag : config_.linear_replay.group_tags) {
+            const auto& group = config_.group(tag);
+            if (cacheGroupParticipatesInBlockTree(group.policy)
+                && source.linearReplayPrefixLimit(tag) != std::numeric_limits<size_t>::max()) {
+                return skip("unsupported_linear_replay_state");
+            }
+        }
         const size_t    ready_tokens = ready_units * cp_size * block_size;
         const auto      groups       = coordinator_manager_->cacheGroups();
         KVCacheResource selected;

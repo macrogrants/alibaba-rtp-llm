@@ -43,6 +43,7 @@ from rtp_llm.ops import (
     KVCacheSpecType,
     MoeConfig,
     ParallelismConfig,
+    RuntimeConfig,
 )
 from rtp_llm.resident_weights import ResidentWeights, checkpoint_digest, vmm
 from rtp_llm.resident_weights.store import StoreSettings
@@ -88,6 +89,7 @@ class BaseModel(object):
     fmha_config: FMHAConfig
     moe_config: MoeConfig
     repeat_layer_weights: bool = False
+    runtime_config: Optional[RuntimeConfig] = None
 
     def __init__(
         self,
@@ -543,6 +545,12 @@ class BaseModel(object):
         ]
 
     @classmethod
+    def _validate_engine_config(
+        cls, engine_config: Any, model_config: ModelConfig
+    ) -> None:
+        """Optionally validate model-specific engine configuration constraints."""
+
+    @classmethod
     def speculative_weight_alias_names(
         cls, target_model: "BaseModel", draft_model_config: ModelConfig
     ) -> tuple[str, ...]:
@@ -577,6 +585,7 @@ class BaseModel(object):
         weight_alias_owner: Optional["BaseModel"] = None,
         weight_alias_names: Sequence[str] = (),
         repeat_layer_weights: bool = False,
+        runtime_config: Optional[RuntimeConfig] = None,
     ) -> "BaseModel":
         """Create model from independent configuration objects.
 
@@ -609,6 +618,7 @@ class BaseModel(object):
             ckpt_cache_config=ckpt_cache_config,
             repeat_layer_weights=repeat_layer_weights,
         )
+        model.runtime_config = runtime_config
         if weight_alias_names and weight_alias_owner is None:
             raise ValueError(
                 "weight_alias_names require an explicit weight_alias_owner"
@@ -762,6 +772,7 @@ class BaseModel(object):
 
         weights_info: ModelDeployWeightInfo = self.get_weight_cls()(
             moe_strategy=self.moe_config.moe_strategy,
+            shared_expert_weight_shard=self.moe_config.shared_expert_weight_shard,
             model_config=self.model_config,
             parallelism_config=self.parallelism_config,
             hw_kernel_config=self.hw_kernel_config,

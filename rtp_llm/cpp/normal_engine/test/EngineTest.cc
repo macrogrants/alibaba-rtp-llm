@@ -1527,6 +1527,27 @@ TEST_F(NormalEngineTest, testDecodeWarmupMeasuresTransientPeakAndRestoresCacheOn
     EXPECT_EQ(engine->resource_context_.cache_manager, production_cache);
 }
 
+TEST_F(NormalEngineTest, PrefillWarmupUsesMinimalCacheForEveryGroup) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+
+    auto& model = engine->model_config_;
+    model.hybrid_attention_config.enable_hybrid_attention = true;
+    model.hybrid_attention_config.hybrid_attention_types  = {HybridAttentionType::LINEAR, HybridAttentionType::NONE};
+    model.linear_attention_config.linear_conv_kernel_dim = 4;
+    model.linear_attention_config.linear_key_head_dim    = 16;
+    model.linear_attention_config.linear_value_head_dim  = 16;
+    model.linear_attention_config.linear_num_key_heads   = 2;
+    model.linear_attention_config.linear_num_value_heads = 2;
+    model.kv_cache_spec_descs = {{{"linear", KVCacheSpecType::LinearAttention}},
+                                 {{"full", KVCacheSpecType::MultiHeadAttention}}};
+
+    const auto  manager = engine->createWarmupCacheManager();
+    const auto& config  = manager->cacheConfig();
+    EXPECT_EQ(config.group("linear").block_num, 2u);
+    EXPECT_EQ(config.group("full").block_num, 2u);
+}
+
 TEST_F(NormalEngineTest, testCacheManagerInitFailureDoesNotPublishPartialState) {
     ModelConfig model;
     model.num_layers                          = 1;
@@ -1745,6 +1766,34 @@ TEST_F(NormalEngineTest, testSparsePrefillWarmupPublishesBothKvRoutes) {
             ASSERT_TRUE(inputs.kv_cache_kernel_block_id.defined());
             EXPECT_EQ(inputs.kv_cache_kernel_block_id.size(0), 2);
             EXPECT_TRUE(inputs.kv_cache_kernel_block_id.eq(0).all().item<bool>());
+        });
+    };
+    struct FactoryResetGuard {
+        ~FactoryResetGuard() {
+            NormalExecutor::test_model_factory = nullptr;
+        }
+    } factory_reset_guard;
+    auto engine = std::make_shared<NormalEngine>(params, nullptr);
+    EXPECT_TRUE(saw_warmup);
+}
+
+TEST_F(NormalEngineTest, PageRrPrefillWarmupHasReservedCacheBacking) {
+    CustomConfig config;
+    config.warm_up = true;
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    KVCacheConfig kv_cache_config;
+    auto          params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    params.model_config_.use_page_rr_kv_cache  = true;
+    bool saw_warmup                            = false;
+    NormalExecutor::test_model_factory         = [&](const GptModelInitParams& init_params) {
+        return std::make_unique<MockModel>(model_config.vocab_size, [&](const GptModelInputs& inputs) {
+            if (inputs.warmup) {
+                saw_warmup = true;
+                EXPECT_TRUE(inputs.kv_cache_block_id.defined());
+                EXPECT_TRUE(inputs.kv_cache_kernel_block_id.defined());
+                EXPECT_FALSE(inputs.kv_cache_group_tags.empty());
+            }
         });
     };
     struct FactoryResetGuard {

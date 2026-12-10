@@ -85,4 +85,8 @@ models_py_merged_test(
     ],
     gpu = "H20_CU13",
     testlib = "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    deps = [
+        "//rtp_llm/models_py/triton_kernels:moe",
+        "//rtp_llm:triton",
+    ],
 )

@@ -31,6 +31,19 @@ py_library(
 )
 
 py_library(
+    name = "custom_tp_collectives",
+    srcs = ["custom_tp_collectives.py"],
+    deps = [
+        ":collective_torch",
+        "//rtp_llm:ops",
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py:utils",
+        "//rtp_llm/models_py/triton_kernels:mla",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "deepep_wrapper",
     srcs = ["deepep_wrapper.py"],
     deps = [

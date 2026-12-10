@@ -88,6 +88,7 @@ class AttentionRawQMergeWorkspaceTest(unittest.TestCase):
                     {
                         "flash_mla_legacy": fake_flash_mla,
                         "flash_mla": fake_flash_mla,
+                        "flash_mla.legacy": fake_flash_mla,
                     },
                 )
             )

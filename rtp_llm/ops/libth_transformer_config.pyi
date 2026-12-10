@@ -475,6 +475,7 @@ class FMHAConfig:
     enable_open_source_fmha: bool
     enable_paged_flashinfer_trt_fmha_v2: bool
     enable_xqa: bool
+    prefill_kv_workspace_budget_bytes: int
     use_aiter_pa: bool
     use_asm_pa: bool
     use_triton_pa: bool
@@ -1224,6 +1225,7 @@ class MoeConfig:
     ll_num_max_token: int
     masked_max_token_num: int
     moe_strategy: str
+    shared_expert_weight_shard: bool
     use_all_gather: bool
     use_deepep_internode: bool
     use_deepep_low_latency: bool

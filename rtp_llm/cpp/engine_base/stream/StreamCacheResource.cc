@@ -237,16 +237,9 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
             memcpy(output->tokens.data_ptr<int>(),
                    payload.propose_tokens.data(),
                    payload.propose_tokens.size() * sizeof(int));
-#if USING_CUDA || USING_ROCM
             // MTP uploads the proposal on its execution stream when this request enters a batch.
             output->all_probs     = std::move(probs);
             output->hidden_states = std::move(hidden);
-#else
-            output->all_probs     = probs.to(torch::kCUDA);
-            output->hidden_states = hidden.to(torch::kCUDA);
-            output->tensors_holder.emplace_back(std::move(probs));
-            output->tensors_holder.emplace_back(std::move(hidden));
-#endif
             stream->setSPOutputBuffer(std::move(output));
         }
     }

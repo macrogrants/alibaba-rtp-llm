@@ -78,6 +78,33 @@ requirement(rtp_kernel)
 requirement(flashattn)
 
 filegroup(
+    name = "collective_projection_gemm_rs_test_sources",
+    srcs = [
+        "modules/factory/linear/impl/cuda/bf16_comm_fusion.py",
+        "modules/factory/linear/impl/cuda/fp8_comm_fusion.py",
+    ],
+    visibility = ["//rtp_llm/models_py/modules/factory/linear/impl/cuda/test:__pkg__"],
+)
+
+filegroup(
+    name = "bounded_projection_jit_test_sources",
+    srcs = [
+        "modules/kimi_k3/bounded_projection_jit_warmup.py",
+        "modules/kimi_k3/kernel_jit_warmup.py",
+        "modules/kimi_k3/linear_ops.py",
+        "modules/factory/attention/mla_prefill_plan.py",
+    ],
+    visibility = ["//rtp_llm/models_py/modules/kimi_k3/test:__pkg__"],
+)
+
+
+filegroup(
+    name = "flash_mla_prefill_api_test_sources",
+    srcs = ["modules/kimi_k3/mla.py"],
+    visibility = ["//rtp_llm/models_py/modules/kimi_k3/test:__pkg__"],
+)
+
+filegroup(
     name = "cutlass_moe_config",
     srcs = glob(["kernels/cuda/fp8_kernel/cutlass_groupgemm/*"]),
     visibility = ["//visibility:public"],
@@ -204,7 +231,7 @@ cc_binary(
 
 py_library(
     name = "modules",
-    srcs = glob([
+    srcs = ["mla_routes.py"] + glob([
         "modules/*.py",
         "modules/**/*.py",
     ], exclude = _DSV4_PPU_MODULES + [
@@ -236,12 +263,23 @@ py_library(
         "//rtp_llm/models_py/distributed:deepep_wrapper",
         "//rtp_llm/models_py/distributed:moriep_wrapper",
         "//rtp_llm/models_py/distributed:collective_torch",
+        "//rtp_llm/models_py/distributed:custom_tp_collectives",
         "//rtp_llm/models_py/distributed:rank_layout",
         "//rtp_llm/models_py/distributed:user_buffers",
     ] + select({
-        # cuda13 locks ship flashinfer-python and deep-ep.
-        "@//:using_cuda13_x86": flashinfer + deep,
-        "@//:using_cuda13_arm": flashinfer + deep,
+        # K3 FP8 Prefill loads the TRTLLM kernels from the pinned cubin package.
+        "@//:using_cuda13_x86": flashinfer + deep + [
+            "//rtp_llm:flashinfer-cubin",
+            "//rtp_llm:nvidia-cutlass-dsl",
+            "//rtp_llm:cuda-linear-attention",
+            "//rtp_llm:flash-linear-attention",
+        ],
+        "@//:using_cuda13_arm": flashinfer + deep + [
+            "//rtp_llm:flashinfer-cubin",
+            "//rtp_llm:nvidia-cutlass-dsl",
+            "//rtp_llm:cuda-linear-attention",
+            "//rtp_llm:flash-linear-attention",
+        ],
         "@//:using_cuda12": flashinfer + deep,
         "@//:using_ppu": deep,
         "@//:using_rocm": [
@@ -282,7 +320,11 @@ py_library(
 )
 
 # Export sitecustomize.py for test targets to fix nvidia-cutlass-dsl import
-exports_files(["modules/factory/sitecustomize.py"])
+exports_files([
+    "modules/factory/fused_moe/utils/mega_moe/buffer.py",
+    "modules/factory/fused_moe/utils/mega_moe/k3_buffer.py",
+    "modules/factory/sitecustomize.py",
+])
 
 exports_files(
     [
@@ -369,6 +411,7 @@ py_library(
     ] + glob(["kernels/cuda/qsa/*.cu", "kernels/cuda/qsa/*.cuh"]),
     deps = [
         ":utils",
+        "//rtp_llm/models_py/distributed:collective_torch",
         "//rtp_llm/resident_weights",
         "//rtp_llm:torch",
         "//rtp_llm:torch_extension_lock",
@@ -521,4 +564,10 @@ exports_files(
         "//rtp_llm/models_py/model_desc/test:__pkg__",
         "//rtp_llm/cpp/models/test:__pkg__",
     ],
+)
+
+filegroup(
+    name = "dsa_kv_chunk_plan_sources",
+    srcs = ["modules/factory/attention/cuda_mla_impl/dsa_kv_chunk_plan.py"],
+    visibility = ["//rtp_llm/models_py/modules/factory/attention/cuda_mla_impl/test:__pkg__"],
 )

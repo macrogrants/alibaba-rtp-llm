@@ -53,9 +53,19 @@ from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
 from rtp_llm.resident_weights import resident_init_tensors
 from rtp_llm.utils.model_weight import W
 
-from .fp8_fp4_base import Fp8Fp4ExecutorBase, normalize_moe_w13_gate_up
+from .fp8_fp4_base import (
+    Fp8Fp4ExecutorBase,
+    _normalize_activation,
+    normalize_moe_w13_gate_up,
+)
 
 _MEGA_MOE_JIT_WARMED_KEYS: set[tuple] = set()
+try:
+    from rtp_llm.models_py.distributed.collective_torch import register_destroy_hook
+
+    register_destroy_hook(_MEGA_MOE_JIT_WARMED_KEYS.clear)
+except ImportError:
+    pass
 _MEGA_MOE_NVCC_TMPDIR_ENV = "MEGA_MOE_NVCC_TMPDIR"
 _MEGA_INTERMEDIATE_ALIGNMENT = 16 * FP4_BLOCK
 _MMA_TYPE = "fp8xfp4"
@@ -197,7 +207,11 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
 
     @property
     def _activation(self) -> str:
-        return self._prepared_policy.activation if self._prepared_policy else "swiglu"
+        return (
+            self._prepared_policy.activation
+            if self._prepared_policy is not None
+            else self.activation
+        )
 
     @property
     def _activation_beta(self) -> float | None:
@@ -262,6 +276,13 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
 
     @classmethod
     def check_conditions(cls, checker: Any, config) -> None:
+        try:
+            activation_type = config.activation_type
+        except AttributeError:
+            activation_type = "swiglu"
+        checker.check(
+            _normalize_activation(activation_type) in cls.supported_activations
+        )
         prepared = getattr(config, "mega_moe_policy", None) is not None
         if prepared:
             checker.check(config.ep_size >= 1)
@@ -271,8 +292,8 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             checker.check(config.ep_size > 1)
         checker.check(config.world_size == config.ep_size)
         checker.check(config.world_rank == config.ep_rank)
+        kernel, allocator = cls._kernel_spec(config)
         if prepared:
-            kernel, allocator = cls._kernel_spec(config)
             checker.check(
                 _mega_moe_available(
                     kernel_name=kernel,
@@ -281,7 +302,20 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
                 )
             )
         else:
-            checker.check(_mega_moe_available())
+            checker.check(
+                _mega_moe_available(kernel_name=kernel, allocator_name=allocator)
+            )
+
+    def _routed_transform(self):
+        import deep_gemm
+
+        return deep_gemm.transform_weights_for_mega_moe
+
+    def _routed_transform_key_suffix(self) -> str:
+        return self._routed_transform().__name__
+
+    def _intermediate_size(self) -> int:
+        return _mega_intermediate_size(self.cfg)
 
     def setup_weights(self, layer_weights: Dict) -> None:
         if self._prepared_policy is not None:
@@ -291,17 +325,11 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             return
 
         """Keep the MegaMoE-resident weights and register the symm-mem buffer."""
-        import deep_gemm
-
-        inter = _mega_intermediate_size(self.cfg)
-        self._transform_routed_weights(layer_weights, deep_gemm, inter)
+        transform_weights = self._routed_transform()
+        inter = self._intermediate_size()
+        self._transform_routed_weights(layer_weights, transform_weights, inter)
 
         self._setup_buffer_and_warmup()
-
-    def _routed_transform(self):
-        import deep_gemm
-
-        return deep_gemm.transform_weights_for_mega_moe
 
     def _shared_transform(self):
         return None
@@ -315,14 +343,16 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
     def _setup_fp4_weights(self, layer_weights, w1_layout):
         if self._fp8_routed:
             raise ValueError("FP8 MegaMoE only accepts FP8 per-block weights")
-        import deep_gemm
 
         inter = (
             self.cfg.moe_inter_dim
             if self._prepared_policy
-            else _mega_intermediate_size(self.cfg)
+            else self._intermediate_size()
         )
-        self._transform_routed_weights(layer_weights, deep_gemm, inter, w1_layout)
+        transform_weights = self._routed_transform()
+        self._transform_routed_weights(
+            layer_weights, transform_weights, inter, w1_layout
+        )
         self._setup_buffer_and_warmup()
 
     def setup_shared_expert_from_fp8(self, w1_w, w1_s, w2_w, w2_s):
@@ -373,7 +403,7 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             num_topk=cfg.n_activated_experts,
             hidden=cfg.dim,
             intermediate_hidden=(
-                _mega_intermediate_size(cfg)
+                self._intermediate_size()
                 if self._prepared_policy is None
                 else cfg.moe_inter_dim
             ),
@@ -430,14 +460,14 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
         self._setup_buffer_and_warmup()
 
     def _transform_routed_weights(
-        self, layer_weights: Dict, deep_gemm, inter: int, w1_layout=None
+        self, layer_weights: Dict, transform_weights, inter: int, w1_layout=None
     ) -> torch.device:
         cfg = self.cfg
         w1_layout = cfg.moe_w1_layout if w1_layout is None else w1_layout
         group = (
             f"fp8_fp4.mega_moe.routed:e{cfg.n_local_experts}:d{cfg.dim}"
             f":source_i{cfg.moe_inter_dim}:i{inter}:w1_{w1_layout}"
-            f":{self._routed_transform().__name__}"
+            f":{self._routed_transform_key_suffix()}"
         )
         (
             self._mega_l1_w,
@@ -455,13 +485,13 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             ),
             consumed_names=(W.moe_w1, W.moe_s1, W.moe_w2, W.moe_s2),
             builder=lambda: self._build_routed_weights(
-                layer_weights, deep_gemm, inter, w1_layout
+                layer_weights, transform_weights, inter, w1_layout
             ),
         )
         return self._mega_l1_w.device
 
     def _build_routed_weights(
-        self, layer_weights: Dict, deep_gemm, inter: int, w1_layout: str
+        self, layer_weights: Dict, transform_weights, inter: int, w1_layout: str
     ):
         """Stack EP-local routed-expert SFs into the int32 UTCCP-transposed
         layout ``fp8_fp4_mega_moe`` expects.
@@ -542,9 +572,16 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
         # Mega MoE transform: L1 gate/up interleave (gran=8 along N) +
         # both SFs UTCCP-transposed. Drop inputs immediately after.
         transform_kwargs = (
-            {"activation": self._activation} if self._activation != "swiglu" else {}
+            {"activation": self._activation}
+            if self._prepared_policy is not None and self._activation != "swiglu"
+            else {}
         )
-        (l1_w, l1_sf), (l2_w, l2_sf) = self._routed_transform()(
+        transform_fn = (
+            self._routed_transform()
+            if transform_weights is None
+            else transform_weights
+        )
+        (l1_w, l1_sf), (l2_w, l2_sf) = transform_fn(
             (w13, s13_int),
             (w2, s2_int),
             **transform_kwargs,
@@ -591,7 +628,7 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             num_experts=cfg.physical_expert_num,
             num_experts_per_rank=cfg.n_local_experts,
             num_topk=cfg.n_activated_experts,
-            intermediate_hidden=_mega_intermediate_size(cfg),
+            intermediate_hidden=self._intermediate_size(),
             num_sms=num_sms,
             max_tokens_per_rank=max_tokens_per_rank,
             include_cap=(
@@ -604,6 +641,12 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
 
     def _jit_warmup_enabled(self) -> bool:
         return self._prepared_policy is not None or mega_moe_jit_warmup_enabled()
+
+    def _extra_warmup_key(self) -> tuple:
+        return ()
+
+    def _warmup_route_indices(self, local_expert_ids: torch.Tensor) -> torch.Tensor:
+        return local_expert_ids
 
     def _maybe_warmup_jit_once(self) -> None:
         if not self._jit_warmup_enabled():
@@ -642,6 +685,9 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             cfg.dim,
             cfg.moe_inter_dim,
             max_tokens_per_rank,
+            cfg.swiglu_limit,
+            self.activation,
+            self._extra_warmup_key(),
             getattr(cfg, "route_scale", 1.0),
             num_sms,
             tuple(token_counts),
@@ -702,7 +748,8 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
         local_expert_ids = cfg.local_expert_start + torch.arange(
             cfg.n_activated_experts, dtype=torch.long, device=device
         ) % max(cfg.n_local_experts, 1)
-        indices = local_expert_ids.view(1, -1).expand(max_tokens, -1).contiguous()
+        route_ids = self._warmup_route_indices(local_expert_ids)
+        indices = route_ids.view(1, -1).expand(max_tokens, -1).contiguous()
         if self.supports_gate_pack:
             scores = torch.zeros(
                 (max_tokens, cfg.n_routed_experts),
@@ -783,13 +830,17 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
         device: torch.device,
         expert_load: Optional[ExpertLoadContext] = None,
     ) -> None:
-        import deep_gemm
-
         sync_cuda_graph_warmup_ranks(
             f"moe.mega_moe.layer{self.cfg.layer_id}.before_deepgemm",
             device,
         )
-        self._run_kernel(y, tokens, expert_load)
+        if expert_load is None:
+            self._run_kernel(y, tokens)
+        else:
+            self._run_kernel(y, tokens, expert_load)
+
+    def _extra_kernel_kwargs(self) -> dict[str, Any]:
+        return {"assume_all_topk_valid": True} if self._fp8_routed else {}
 
     def _run_kernel(
         self,
@@ -799,7 +850,7 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
     ) -> None:
         import deep_gemm
 
-        kwargs = {"assume_all_topk_valid": True} if self._fp8_routed else {}
+        kwargs = dict(self._extra_kernel_kwargs())
         if expert_load is not None:
             kwargs["cumulative_local_expert_recv_stats"] = (
                 expert_load.expert_token_counts

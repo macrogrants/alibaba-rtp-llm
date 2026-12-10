@@ -96,6 +96,8 @@ arch_with_version_dep = select({
 requirement([
     "quack-kernels",
     "flash-attn-4",
+    "cuda-linear-attention",
+    "flash-linear-attention",
     "sentencepiece",
     "transformers",
     "pynvml",

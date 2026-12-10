@@ -189,6 +189,7 @@ test_suite(
         ":test_mtp_hidden_buffer",
         ":test_moe_warmup",
         ":test_cp_coalesce_distributed",
+        "//rtp_llm/models_py/model_desc/test:kimi_k31_cuda13_x86_unit",
     ] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
 )
 

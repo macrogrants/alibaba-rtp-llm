@@ -116,6 +116,7 @@ py_test(
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py/distributed:collective_torch",
+        "//rtp_llm/models_py/distributed:custom_tp_collectives",
     ],
     timeout = "short",
     env = {"GPU_COUNT": "0"},

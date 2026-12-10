@@ -10,13 +10,19 @@ Two operators:
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 
-# flash_mla requires CUDA >= 12.9. On unsupported envs the symbols stay
-# undefined and any caller using sparse MLA will fail fast at use time.
+from rtp_llm.models_py.utils.flash_mla_legacy import is_missing_libcuda_error
+
 _FLASH_MLA_AVAILABLE = False
+flash_mla_sparse_fwd: Any = None
+flash_mla_with_kvcache: Any = None
+get_mla_metadata: Any = None
+
+# flash_mla requires CUDA >= 12.9. On unsupported envs the symbols stay
+# None and any caller using sparse MLA will fail fast at use time.
 try:
     if torch.version.cuda:
         major, minor = map(int, torch.version.cuda.split(".")[:2])
@@ -30,6 +36,10 @@ try:
             _FLASH_MLA_AVAILABLE = True
 except (ImportError, AttributeError, ValueError) as e:
     logging.warning(f"flash_mla not available: {e}. Requires CUDA >= 12.9")
+except OSError as e:
+    if not is_missing_libcuda_error(e):
+        raise
+    logging.warning(f"flash_mla unavailable without CUDA driver: {e}")
 
 from rtp_llm.models_py.modules.factory.attention import common
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_kv_cache_write_op import (
@@ -67,7 +77,7 @@ from rtp_llm.ops import (
 from rtp_llm.ops.compute_ops import KVCache, PyAttentionInputs, rtp_llm_ops
 from rtp_llm.utils.model_weight import W
 
-from .rope_emb_new import NewMlaRotaryEmbeddingOp
+from .rope_emb_new import NewMlaRotaryEmbeddingOp, NoopMlaRotaryEmbeddingOp
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -107,6 +117,8 @@ def _allocate_prefill_fused_kv(
 class SparseMlaOp(object):
     """BF16 sparse MLA: flash_mla_sparse_fwd on a flat KV buffer."""
 
+    workspace_owner = None
+
     def __init__(
         self,
         num_heads: int,
@@ -134,6 +146,7 @@ class SparseMlaOp(object):
 
     # Sub-classes that consume KV in paged layout override this to True.
     expects_paged_kv: bool = False
+    projects_values: bool = False
 
     def plan(
         self,
@@ -514,7 +527,7 @@ class SparseMlaImpl(MlaImplBase):
         attn_configs: AttentionConfigs,
         attn_inputs: PyAttentionInputs,
         weights: List[Dict[str, torch.Tensor]],
-        cos_sin_cache: torch.Tensor,
+        cos_sin_cache: Optional[torch.Tensor],
         fmha_config: Optional[FMHAConfig] = None,
         use_trt_fmha: bool = False,
         quant_config: Optional[object] = None,
@@ -522,6 +535,8 @@ class SparseMlaImpl(MlaImplBase):
         is_cuda_graph: bool = False,
         parallelism_config: Optional[ParallelismConfig] = None,
         fmha_impl: Optional[type] = None,
+        apply_rope: bool = True,
+        fmha_impl_kwargs: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__(
             attn_configs=attn_configs,
@@ -563,6 +578,7 @@ class SparseMlaImpl(MlaImplBase):
             op_kwargs["deterministic_decode"] = bool(
                 getattr(fmha_config, "deterministic_gemm", False)
             )
+        op_kwargs.update(fmha_impl_kwargs or {})
         self.fmha_impl: SparseMlaOp = op_cls(
             attn_configs.head_num,
             attn_configs.kv_lora_rank,
@@ -574,23 +590,28 @@ class SparseMlaImpl(MlaImplBase):
             **op_kwargs,
         )
 
-        self.rope_impl = NewMlaRotaryEmbeddingOp(
-            cos_sin_cache=cos_sin_cache,
-            is_neox_style=self.attn_configs.rope_config.is_neox_style,
+        self.rope_impl = (
+            NewMlaRotaryEmbeddingOp(
+                cos_sin_cache=cos_sin_cache,
+                is_neox_style=self.attn_configs.rope_config.is_neox_style,
+            )
+            if apply_rope
+            else NoopMlaRotaryEmbeddingOp()
         )
         # SM10x flash_mla_with_kvcache(is_fp8_kvcache=True) applies 2^floor(log2(s))
         # to fp8_ds_mla float32 scales; rounding scales up to exact powers of two
         # prevents systematic value attenuation while keeping SM89/SM90 unchanged.
         self._fp8_kv_pow2_scale = (
             attn_configs.kv_cache_dtype == KvCacheDataType.FP8
-            and is_sm10x(cos_sin_cache.device)
+            and is_sm10x(cos_sin_cache.device if cos_sin_cache is not None else None)
         )
         self.kv_cache_write_op = MlaKVCacheWriteOp(
             kv_cache_dtype=attn_configs.kv_cache_dtype,
             pow2_scale=self._fp8_kv_pow2_scale,
         )
 
-        self._fuse_qk_rope_cat_cache_mla = fuse_kernels_enabled()
+        self._apply_rope = apply_rope
+        self._fuse_qk_rope_cat_cache_mla = apply_rope and fuse_kernels_enabled()
         self._kv_cache_type = (
             "fp8_ds_mla"
             if attn_configs.kv_cache_dtype == KvCacheDataType.FP8
@@ -618,7 +639,9 @@ class SparseMlaImpl(MlaImplBase):
 
     def configure_fusion(self, hw_kernel_config) -> None:
         """Use the same resolved fusion policy as the model's MLA/Indexer layers."""
-        self._fuse_qk_rope_cat_cache_mla = fuse_kernels_enabled(hw_kernel_config)
+        self._fuse_qk_rope_cat_cache_mla = self._apply_rope and fuse_kernels_enabled(
+            hw_kernel_config
+        )
 
     def create_params(self, attn_inputs: PyAttentionInputs) -> None:
         """Allocate fmha_params and run the first prepare(). Override hook."""
@@ -1008,13 +1031,7 @@ class SparseMlaImpl(MlaImplBase):
             )
         else:
             self.rope_impl.forward(q_pe, k_pe, self.rope_params)
-            self.kv_cache_write_op.forward(
-                compressed_kv,
-                k_pe,
-                kv_cache,
-                self.rope_params,
-            )
-
+            self._write_kv_cache(compressed_kv, k_pe, kv_cache)
         common.apply_write_cache_store(
             self.write_cache_store_impl, self.attn_inputs, kv_cache
         )
@@ -1028,5 +1045,14 @@ class SparseMlaImpl(MlaImplBase):
             q_transformed, kv_input, topk_indices, layer_id=layer_id
         )
 
-        # 4. Project attention output via W_vc → final output
-        return self._apply_output_bmm(attn_output, layer_id)
+        # Apply output BMM to get final output
+        output = (
+            attn_output
+            if self.fmha_impl.projects_values
+            else self._apply_output_bmm(attn_output, layer_id)
+        )
+
+        return output
+
+    def _write_kv_cache(self, compressed_kv, k_pe, kv_cache):
+        self.kv_cache_write_op.forward(compressed_kv, k_pe, kv_cache, self.rope_params)

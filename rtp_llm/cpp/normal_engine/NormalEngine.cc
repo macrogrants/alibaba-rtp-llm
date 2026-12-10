@@ -602,11 +602,13 @@ absl::StatusOr<GenerateStreamPtr> NormalEngine::preRun(const std::shared_ptr<Gen
     const auto reserve_step = reserveStepForStream(stream->generateConfig()->isPrefillOnly());
     stream->setReserveStep(reserve_step);
     if (mode == preRunMode::decode_warm_up) {
+        stream->setIsFakeStream(true);
         stream->setIsContextStream(false);
         const size_t seq_size_per_block = model_config_.attn_config.tokens_per_block;
         const size_t reserved_blocks = warmUpReservedBlockCount(stream->seqLength(), reserve_step, seq_size_per_block);
         stream->fakeInitKVBlock(reserved_blocks);
     } else if (mode == preRunMode::prefill_warm_up && resource_context_.cache_manager) {
+        stream->setIsFakeStream(true);
         // Generation-prefill CUDA Graph capture needs a temporary real KV pool, while the
         // framework warmup stream deliberately does not allocate request KV
         // blocks. Keep the model-level KV tensor and per-request block table
@@ -803,13 +805,14 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
                                                    /*primary_graph_is_prefill=*/false,
                                                    params.parallelism_config.role_type,
                                                    params.sp_config.type);
-        // Sparse MLA runs the indexer during long prefill (including CP eager
-        // warmup). Its KV route must exist even when warmup does not capture a
+        // Sparse MLA and Page-RR attention need a KV route during long prefill
+        // (including CP eager warmup) even when warmup does not capture a
         // generation-prefill graph.
         const bool sparse_mla_requires_kv_cache =
             model_config_.attn_config.use_mla && model_config_.attn_config.is_sparse;
         if (parallelism_config.pp_size > 1
-            || (!generation_prefill_cuda_graph_requested && !sparse_mla_requires_kv_cache)) {
+            || (!generation_prefill_cuda_graph_requested && !sparse_mla_requires_kv_cache
+                && !model_config_.use_page_rr_kv_cache)) {
             if (parallelism_config.pp_size > 1) {
                 executor_.reset(new PPExecutor(params, nullptr, true));
             } else {
@@ -824,9 +827,10 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
             return WarmUpResult({device_status.device_memory_status.available_bytes, max_consumed});
         }
 
-        // Sparse MLA indexers and generation-prefill graphs need a real KV
-        // layout. Map logical warmup blocks to reserved block 0 in a minimal
-        // temporary pool; production request blocks are allocated afterwards.
+        // Sparse MLA indexers, Page-RR attention, and generation-prefill graphs
+        // need a real KV layout. Map logical warmup blocks to reserved block 0
+        // in a minimal temporary pool; production request blocks are allocated
+        // afterwards.
         auto                warmup_cache_manager = createPrefillWarmUpCacheManager(params);
         WarmupMemoryTracker memory_tracker;
 

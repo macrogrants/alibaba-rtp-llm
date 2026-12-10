@@ -4428,6 +4428,9 @@
    "e0f1324486bb90be6bde28bd0afbaf78a38827948d37f93f90318a01da8a3f8c",
    "e9b0f115a68f2f84c0f6d9b7e863a29517f6dfe5f7b7d07d1d9da8904754e9a2"
   ],
+  "cuda-linear-attention": [
+   "007154cc956e143d8a2ff0fac2c6a9fbbc7dffd5fbe2f7adaba89696d7fd0ab1"
+  ],
   "cuda-pathfinder": [
    "1503af579d8379c24bdd65528379bc57039b0455be9f5f9686cf8e473a1fce51"
   ],
@@ -4476,7 +4479,7 @@
    "4e7509a2ad6fd84d6f195fcac0aedc33f2a7c7b3965e777da821cb9d1cfc4787"
   ],
   "deep-gemm": [
-   "f2c019bd99c260ad5dd3d7cdf0135aa7ec0ee5629d4a3008c53594142b365a8d"
+   "22ec68337c275febfc06c628a9d848a7017d0de91225433db4b0c7985f9fa96e"
   ],
   "distro": [
    "2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed",
@@ -4510,11 +4513,11 @@
   "flash-attn-4": [
    "8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949"
   ],
-  "flash-mla": [
-   "4e729f23823e02ef95e5c94a1d41b9031e8e4b00682f0c44392f480fed15899e"
+  "flash-linear-attention": [
+   "20db1cc279f59abf8f18d20cc9fa575eeb152cf781cc4bff78e5a1d8a77141de"
   ],
-  "flash-mla-legacy": [
-   "9a0d330ee0875d7bbca8772f7467a561c31627583373c1d5c06c7e183810ec7a"
+  "flash-mla": [
+   "ee0c702f4bb9293c694dac8e257f45d24f707bc187de8497b6787cc08ce496ac"
   ],
   "flashinfer-cubin": [
    "4072220cbf495bf9f0d2627cd02d08c127c3fb0990d5c84e3d5cb36aa8a581d0"
@@ -25788,6 +25791,9 @@
    "e833404527908776bc46991484f825dede7df7e9bca544334a292e845c794eb8",
    "f43ebc01ed8143d2fc7a2ae5bec1c64f96b35d72f55f728198ded869605bcbfd"
   ],
+  "cuda-linear-attention": [
+   "aad30390809c5d4b4e017a779f046e383407c0add52f700b43917e7c5ecdc4d4"
+  ],
   "cuda-pathfinder": [
    "e29e59829c297a7a5233bd9cc71094fc5bddbd076951482670178f9eade39b1f"
   ],
@@ -25848,7 +25854,7 @@
    "76c04452cfbd8acf363ceeea1b59dc95b970fc945f86dec5b39bbb1b200dfcf0"
   ],
   "deep-gemm": [
-   "089cabc84ed0a64cef6614b9553f8a99e7b42e95369aea71c974f50d2788cfae"
+   "1a1f80edf8bdf5bc81e34ecb7c56d968d0897b0a75c82f88bff98c77c2432d15"
   ],
   "distro": [
    "2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed",
@@ -25885,11 +25891,11 @@
   "flash-attn-4": [
    "8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949"
   ],
-  "flash-mla": [
-   "047ea42f62f8a7057dfcf376f521aa53ecc5d7d1731b9491cc75b70863e96ce1"
+  "flash-linear-attention": [
+   "20db1cc279f59abf8f18d20cc9fa575eeb152cf781cc4bff78e5a1d8a77141de"
   ],
-  "flash-mla-legacy": [
-   "42cd4e4980f913a294b010b9c6125621f1398ea84d6c0b064c7ccf4e40f3f1fc"
+  "flash-mla": [
+   "f71a7d28f5508e0e0a43cbd540327fddbbc659a32c94b11f50492dd8aac36260"
   ],
   "flashinfer-cubin": [
    "4072220cbf495bf9f0d2627cd02d08c127c3fb0990d5c84e3d5cb36aa8a581d0"

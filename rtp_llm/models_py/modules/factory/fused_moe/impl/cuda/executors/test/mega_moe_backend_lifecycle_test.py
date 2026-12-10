@@ -126,6 +126,7 @@ class MegaMoeLifecycleTest(unittest.TestCase):
             local_expert_start=0,
             local_expert_end=4,
             activation_clamp=5.0,
+            activation_type="swiglu",
             fast_math=False,
             swiglu_limit=5.0,
             route_scale=1.0,
@@ -145,6 +146,7 @@ class MegaMoeLifecycleTest(unittest.TestCase):
         nn.Module.__init__(model)
         FusedMoeExpertExecutor.__init__(model, cfg, FusedMoEQuantConfig(), {})
         model.cfg = cfg
+        model.activation = cfg.activation_type
         model._is_decode_role = False
         model._num_shared_experts = 0
         model._mega_group = object()

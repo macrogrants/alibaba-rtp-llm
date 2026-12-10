@@ -10,6 +10,7 @@ import torch
 
 QWEN4_FP8_NVFP4_RECIPE = "qwen4_fp8_nvfp4"
 HY4_NVFP4_FP8_RECIPE = "hy4_nvfp4_fp8"
+KIMI_K31_NVFP4_RECIPE = "kimi_k31_nvfp4"
 
 
 def _parse_block_structure(
@@ -141,6 +142,7 @@ class QuantizationConfig(ABC):
     kv_cache_quant_algo: Optional[str] = None
     activation_amax: Optional[float] = None
     online_cache_dir: Optional[str] = None
+    activation_scheme: str = "static"
 
     def __init__(self, bits: int, group_size: int, is_quanted: bool, **kwargs: Any):
         super().__init__()
@@ -991,9 +993,14 @@ class ModelOptFp4Config(QuantizationConfig):
         self.mtp_dense_storage = kwargs.get("mtp_dense_storage", "inherit")
         qwen4_recipe = self.model_recipe == QWEN4_FP8_NVFP4_RECIPE
         hy4_recipe = self.model_recipe == HY4_NVFP4_FP8_RECIPE
-        if self.model_recipe is not None and not (qwen4_recipe or hy4_recipe):
+        k31_recipe = self.model_recipe == KIMI_K31_NVFP4_RECIPE
+        if self.model_recipe is not None and not (
+            qwen4_recipe or hy4_recipe or k31_recipe
+        ):
             raise ValueError(f"Unsupported modelopt_fp4 recipe: {self.model_recipe}")
-        if qwen4_recipe:
+        if k31_recipe:
+            self.supported_model_types = ("kimi_k31",)
+        elif qwen4_recipe:
             self.supported_model_types = ("qwen4_exp", "qwen4_exp_mtp")
         elif hy4_recipe:
             self.supported_model_types = (
@@ -1046,6 +1053,15 @@ class ModelOptFp4Config(QuantizationConfig):
         else:
             self.hybrid_attn_quant_method = None
         self.exclude_modules = set(kwargs.get("exclude_modules", []))
+        self.activation_scheme = (
+            kwargs["activation_scheme"]
+            if "activation_scheme" in kwargs
+            else ("dynamic" if k31_recipe else "static")
+        )
+        if k31_recipe and self.activation_scheme != "dynamic":
+            raise ValueError(
+                "Kimi K3.1 NVFP4 projections require dynamic activation scales"
+            )
 
     @classmethod
     def get_method(cls) -> str:
@@ -1274,6 +1290,12 @@ DEFAULT_MODELOPT_FP4_HYBRID_FP8_PER_BLOCK_QUANT_CONFIG = ModelOptFp4Config(
     is_quanted=False,
     hybrid_attn_quant_method="FP8_PER_BLOCK",
 )
+DEFAULT_KIMI_K31_NVFP4_QUANT_CONFIG = ModelOptFp4Config(
+    bits=4,
+    group_size=16,
+    is_quanted=False,
+    model_recipe=KIMI_K31_NVFP4_RECIPE,
+)
 
 DEFAULT_W4A8_INT4_PER_CHANNEL_QUANT_CONFIG = W4a8Int4PerChannelQuantConfig(
     bits=4, group_size=128, is_quanted=False
@@ -1315,6 +1337,7 @@ preset_quant_config = {
     "QUARKMXFP4": DEFAULT_QUARK_MXFP4_QUANT_CONFIG,
     "MODELOPT_FP4": DEFAULT_MODELOPT_FP4_QUANT_CONFIG,
     "MODELOPT_NVFP4": DEFAULT_MODELOPT_FP4_HYBRID_FP8_PER_BLOCK_QUANT_CONFIG,
+    "KIMI_K31_NVFP4": DEFAULT_KIMI_K31_NVFP4_QUANT_CONFIG,
     "QWEN4_FP8_NVFP4": DEFAULT_QWEN4_FP8_NVFP4_QUANT_CONFIG,
     "HY4_NVFP4_FP8": DEFAULT_HY4_NVFP4_FP8_QUANT_CONFIG,
     "HY4_NVFP4": DEFAULT_HY4_NVFP4_FP8_QUANT_CONFIG,

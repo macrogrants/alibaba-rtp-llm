@@ -36,11 +36,17 @@ class MlaKVCacheWriteOp:
         self,
         kv_cache_dtype: KvCacheDataType,
         pow2_scale: bool = False,
+        fp8_compute: bool = False,
     ) -> None:
+        if fp8_compute and kv_cache_dtype != KvCacheDataType.FP8:
+            raise ValueError("FP8 MLA compute requires ordinary FP8 cache")
         self.kv_cache_type = (
             "fp8_ds_mla" if kv_cache_dtype == KvCacheDataType.FP8 else "auto"
         )
         self.pow2_scale = pow2_scale
+        self.use_ue8m0 = False
+        if fp8_compute:
+            self.kv_cache_type = "fp8"
         # Scale tensor is required for concat_and_cache_mla even in non-FP8 mode
         self.scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
 
@@ -154,7 +160,11 @@ class MlaKVCacheWriteOp:
                 slot_mapping = fmha_params.slot_mapping[total_global_ids]
             else:
                 slot_mapping = fmha_params.slot_mapping
-            if self.pow2_scale and self.kv_cache_type == "fp8_ds_mla":
+            if (
+                self.pow2_scale
+                and not self.use_ue8m0
+                and self.kv_cache_type == "fp8_ds_mla"
+            ):
                 cat_cache_mla_fp8_pow2(
                     append_ckv_t,
                     key_pe,
@@ -169,4 +179,5 @@ class MlaKVCacheWriteOp:
                     slot_mapping,
                     self.kv_cache_type,
                     self.scale,
+                    **({"use_ue8m0": True} if self.use_ue8m0 else {}),
                 )

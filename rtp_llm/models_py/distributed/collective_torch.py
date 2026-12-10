@@ -8,7 +8,17 @@ import os
 import re
 import threading
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 if TYPE_CHECKING:
     from rtp_llm.models_py.distributed.nvlink_comm import NvlinkCommunicator
@@ -45,6 +55,13 @@ _canonical_p2p = None
 _nvlink_comms: Dict[Group, object] = {}
 _nvlink_comms_by_pg_id: Dict[int, object] = {}
 _stage_gloo_group: Optional[torch.distributed.ProcessGroup] = None
+_destroy_hooks: List[Callable[[], None]] = []
+
+
+def register_destroy_hook(hook: Callable[[], None]) -> None:
+    """Register a cleanup callback run during destroy_distributed_environment()."""
+    if hook not in _destroy_hooks:
+        _destroy_hooks.append(hook)
 
 
 class _GrowOnlyHolder:
@@ -1114,6 +1131,11 @@ def destroy_distributed_environment():
         rocm_rccl.destroy_capture_comm()
 
     _canonical_p2p = None
+    for hook in list(_destroy_hooks):
+        try:
+            hook()
+        except Exception as exc:
+            logging.warning("[rank: %d] destroy hook %r failed: %s", rank, hook, exc)
     # Direct GLM5 NCCL communicators must be released while the underlying
     # torch process groups and CUDA runtime are still alive.
     from rtp_llm.models_py.distributed import pynccl_cp
@@ -1205,6 +1227,12 @@ def _get_group(
         )
 
     return _group_map[group_key]
+
+
+def get_process_group(group: Group) -> torch.distributed.ProcessGroup:
+    """Return RTP's initialized process group for collective operators."""
+
+    return _get_group(group)
 
 
 # 需要注意：调用 send/recv 时如果某些 rank 没有操作，就没有对应的 ncclgroupstart/ncclgroupend
@@ -1470,10 +1498,15 @@ def all_gather_into(
 ) -> torch.Tensor:
     """Gather into ``output`` on the standard path while preserving TP fast paths.
 
-    RCCL capture and symmetric-memory implementations own their result storage and
-    may return a different tensor. Callers must use the returned tensor.
+    Fast paths that own their scratch storage are copied back into ``output`` so
+    callers can rely on ``output`` containing the gathered result.
     """
-    return _all_gather_impl(tensor, group, output)
+    if not tensor.is_contiguous():
+        raise ValueError("all_gather_into input must be contiguous")
+    gathered = _all_gather_impl(tensor, group, output)
+    if gathered is not output:
+        output.copy_(gathered)
+    return output
 
 
 def all_gather(tensor: torch.Tensor, group: Group) -> torch.Tensor:
@@ -1576,6 +1609,37 @@ def nvlink_reduce_scatter(
     return out
 
 
+def all_to_all_single(
+    tensor: torch.Tensor, group: Group, *, output: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Exchange equal contiguous dim-0 chunks across the process group."""
+
+    process_group = _get_group(group)
+    world_size = torch.distributed.get_world_size(process_group)
+    if world_size <= 1:
+        return tensor
+    if tensor.ndim == 0 or tensor.shape[0] % world_size:
+        raise ValueError(
+            "all_to_all_single requires dim0 divisible by group size: "
+            f"shape={tuple(tensor.shape)}, world_size={world_size}"
+        )
+    send = tensor.contiguous()
+    if output is None:
+        output = torch.empty_like(send)
+    elif (
+        output.shape != send.shape
+        or output.dtype != send.dtype
+        or output.device != send.device
+        or not output.is_contiguous()
+        or output.untyped_storage().data_ptr() == send.untyped_storage().data_ptr()
+    ):
+        raise ValueError(
+            "AllToAll output must match input and use separate contiguous storage"
+        )
+    torch.distributed.all_to_all_single(output, send, group=process_group)
+    return output
+
+
 def reduce_scatter(input_tensor: torch.Tensor, group: Group) -> torch.Tensor:
     """Reduce-scatter a tensor across all ranks in the group.
 
@@ -1593,19 +1657,27 @@ def reduce_scatter(input_tensor: torch.Tensor, group: Group) -> torch.Tensor:
     """
     process_group = _get_group(group)
     world_size = torch.distributed.get_world_size(process_group)
-    assert input_tensor.shape[0] % world_size == 0, (
-        f"reduce_scatter: input dim 0 ({input_tensor.shape[0]}) "
-        f"must be divisible by world_size ({world_size})"
-    )
-    chunk_size = input_tensor.shape[0] // world_size
+    if input_tensor.ndim == 0 or input_tensor.shape[0] % world_size != 0:
+        raise ValueError(
+            f"reduce_scatter: input dim 0 ({tuple(input_tensor.shape)}) "
+            f"must be divisible by world_size ({world_size})"
+        )
+    if world_size == 1:
+        return input_tensor
+    if input_tensor.numel() == 0:
+        return input_tensor.new_empty(
+            [input_tensor.shape[0] // world_size] + list(input_tensor.shape[1:])
+        )
+    source = input_tensor.contiguous()
+    chunk_size = source.shape[0] // world_size
     output_tensor = torch.empty(
-        [chunk_size] + list(input_tensor.shape[1:]),
-        device=input_tensor.device,
-        dtype=input_tensor.dtype,
+        [chunk_size] + list(source.shape[1:]),
+        device=source.device,
+        dtype=source.dtype,
     )
     torch.distributed.reduce_scatter_tensor(
         output_tensor,
-        input_tensor,
+        source,
         op=torch.distributed.ReduceOp.SUM,
         group=process_group,
     )
@@ -1725,6 +1797,7 @@ __all__ = [
     "init_user_buffers_environment",
     "distributed_environment_initialized",
     "destroy_distributed_environment",
+    "register_destroy_hook",
     "send",
     "recv",
     "broadcast",
@@ -1737,6 +1810,8 @@ __all__ = [
     "acquire_grow_only_u8_holder",
     "clear_grow_only_buffers",
     "get_nvlink_comm",
+    "all_to_all_single",
+    "get_process_group",
     "reduce_scatter",
     "barrier",
 ]

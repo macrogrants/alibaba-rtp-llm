@@ -1019,6 +1019,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
         }
 #endif
 
+        const bool packed_mtp_draft_update =
+            !is_block_draft_ && batch_stream_processor_->draftInputLayout() == mtp::DraftInputLayout::COMPACT;
         if (!params.py_sp_model.is_none()) {
             RTP_LLM_LOG_INFO("[speculative decoding] using py model");
             const bool enable_cuda_graph = params.hw_kernel_config.enable_cuda_graph;
@@ -1043,7 +1045,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                        draft_graph_allowed,
                                        false,
                                        /*enable_cache_store=*/true,
-                                       mtp_indexer_share_enabled_ ? MtpIndexerRole::REUSE : MtpIndexerRole::NORMAL));
+                                       mtp_indexer_share_enabled_ ? MtpIndexerRole::REUSE : MtpIndexerRole::NORMAL,
+                                       packed_mtp_draft_update));
             }
             /** MTP separates prefill/decode graph shapes; DSpARK/DFlash block drafts separate fixed PROPOSE/COMMIT
              * entry points. */
@@ -1068,7 +1071,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                        draft_graph_allowed,
                                        dspark_prefill_commit_only_,
                                        /*enable_cache_store=*/true,
-                                       mtp_indexer_share_enabled_ ? MtpIndexerRole::SEED : MtpIndexerRole::NORMAL));
+                                       mtp_indexer_share_enabled_ ? MtpIndexerRole::SEED : MtpIndexerRole::NORMAL,
+                                       packed_mtp_draft_update));
             }
         }
         if (mtp_indexer_share_enabled_) {
@@ -1087,7 +1091,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                                               true,
                                                               false,
                                                               true,
-                                                              MtpIndexerRole::SEED));
+                                                              MtpIndexerRole::SEED,
+                                                              packed_mtp_draft_update));
         }
     }
     const auto& draft_weights = mtp_params->gpt_weights;
@@ -1454,9 +1459,9 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     // draft model prefill
     {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(draft_model_forward)");
-        // CP and DSpARK target hidden states are rank-local. Do not broadcast
+        // CP and block draft target hidden states are rank-local. Do not broadcast
         // rank 0's copy; after syncing the remaining inputs, every rank binds
-        // the normalized output produced by its own target forward.
+        // the hidden states produced by its own target forward.
         if (cp_enabled || is_block_draft_) {
             model_input.last_hidden_states = torch::Tensor();
         }
@@ -2017,6 +2022,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         } else {
             run_target_forward();
         }
+
         mtp::maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, model_input.combo_tokens.numel());
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
@@ -2089,7 +2095,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         if (spec_logits_processor_present && !spec_logits_result->has_active_processor) {
             return absl::InternalError(
                 "MTP async spec logits processor is present but no verify artifact was produced; "
-                         "disable MTP/async or implement spec verify for this processor");
+                "disable MTP/async or implement spec verify for this processor");
         }
 
         if (isTpRank0()) {
@@ -3592,13 +3598,13 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
         // model_input.combo_tokens assignments do not mutate this storage.
         pre_propose_token_t_raw = to_cuda_i32_flat(model_input.combo_tokens);
     }
-    const auto all_streams = stream_groups.allStreams();
 
     // Seeds remain request-scoped and TP-local. Seed/reuse decode models share
     // MegaMoE communication buffers, so DP peers can independently choose their
     // indexer path while entering the same EP collective. TP peers still agree.
     bool use_seed_graph = false;
     if (mtp_indexer_share_enabled_) {
+        const auto                 all_streams = stream_groups.allStreams();
         std::vector<torch::Tensor> seed_rows;
         bool                       all_seeded = isTpRank0() && all_streams.size() == batch_size;
         if (all_seeded) {
@@ -3680,14 +3686,12 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
     {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.draft_model_decode(build_spec_decode_input)");
         // prepare spec decode input
-        const auto tokens_per_batch = static_cast<int32_t>(propose_step_ + 1);
-        (void)tokens_per_batch;  // consumed only by the USING_CUDA fused path
         torch::Tensor input_lengths;
 #if USING_CUDA
+        const auto tokens_per_batch = static_cast<int32_t>(propose_step_ + 1);
         if (tokens_per_batch <= 8) {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.draft_model_decode(build_spec_tokens_metadata_fused)");
-            draft_token_ids_t =
-                torch::empty({static_cast<int64_t>(batch_size), static_cast<int64_t>(tokens_per_batch)}, cuda_i32);
+            draft_token_ids_t = torch::empty({static_cast<int64_t>(batch_size), tokens_per_batch}, cuda_i32);
             input_lengths = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
             model_input.lm_output_indexes =
                 torch::empty({static_cast<int64_t>(batch_size * tokens_per_batch)}, cuda_i32);

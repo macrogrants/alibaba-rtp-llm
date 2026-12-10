@@ -77,6 +77,7 @@ def cuda13_suites():
             # mega_moe_se case on this same CP2/DP2 page-RR topology.
             smoke_test(
                 name="smoke_v4_flash_0731_pd_cp2ep2_dp2ep2_dspark_cprr_async_xgrammar_json_sm100",
+                # Golden refreshed for flash-mla==1.0.0+db0745d.cu132 (queries 18-21 JSON weather fields).
                 task_info="data/model/deepseek_v4/q_r_v4_flash_0731_pd_cp2ep2_dp2ep2_dspark_async_xgrammar_json_sm100_arm.json",
                 sleep_time_qr=10,
                 data=["//rtp_llm/flexlb:flexlb_jar", "//rtp_llm/flexlb:smoke_java_runtime"],
@@ -143,6 +144,7 @@ def cuda13_suites():
     native.test_suite(
         name = "smoke_cuda13_x86",
         tests = [
+            "//rtp_llm/test/smoke/kimi_k3:kimi_k31_single",
             # CRC write/read regression with real HOST reuse in two prefix
             # regimes; DEVICE/DISK/remote reuse are disabled so each second
             # query must reload HOST blocks. The fixture carries the

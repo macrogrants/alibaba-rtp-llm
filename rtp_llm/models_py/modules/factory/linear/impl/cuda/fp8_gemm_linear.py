@@ -227,3 +227,9 @@ class CudaFp8GEMMLinear(LinearBase):
         return self._deepgemm_linear.forward_quantized_with_bias_gelu_quantized(
             input, input_scales
         )
+
+    def quantize_collective_input(
+        self, input: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize collective inputs using the backing DeepGEMM FP8 quantizer."""
+        return self._deepgemm_linear.quantize_input(input)

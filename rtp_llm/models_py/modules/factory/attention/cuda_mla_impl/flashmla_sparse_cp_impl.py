@@ -10,6 +10,13 @@ from typing import Dict, List, NamedTuple, Optional
 
 import torch
 
+
+from rtp_llm.models_py.utils.flash_mla_legacy import is_missing_libcuda_error
+
+flash_mla_sparse_fwd = None
+flash_mla_with_kvcache = None
+get_mla_metadata = None
+
 try:
     cuda_ver = torch.version.cuda or ""
     _major, _minor = (int(x) for x in (cuda_ver.split(".") + ["0", "0"])[:2])
@@ -21,6 +28,10 @@ try:
         )
 except (ImportError, AttributeError, ValueError) as _e:
     logging.warning(f"flash_mla not available: {_e}. Requires CUDA >= 12.9")
+except OSError as _e:
+    if not is_missing_libcuda_error(_e):
+        raise
+    logging.warning(f"flash_mla unavailable without CUDA driver: {_e}")
 
 from rtp_llm.models_py.distributed.collective_torch import Group
 from rtp_llm.models_py.distributed.pynccl_cp import (
@@ -442,6 +453,10 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             self._fp8_kernel_metadata_q0_key = key
             return
 
+        if get_mla_metadata is None:
+            raise RuntimeError(
+                "flash_mla get_mla_metadata is unavailable; requires CUDA >= 12.9 and flash_mla"
+            )
         tile_sched_q0, num_splits_q0 = get_mla_metadata(  # type: ignore
             cache_seqlens=None,
             num_q_tokens_per_head_k=key[0],
@@ -1058,6 +1073,10 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
         if kv_cache_flat.ndim == 3:
             kv_cache_flat = kv_cache_flat.unsqueeze(-2)
         global_topk = self._convert_topk_indices_to_global(topk).squeeze(1).unsqueeze(0)
+        if flash_mla_with_kvcache is None:
+            raise RuntimeError(
+                "flash_mla_with_kvcache is unavailable; requires CUDA >= 12.9 and flash_mla"
+            )
         meta = self._fp8_kernel_metadata_q0
         attn_out, _ = flash_mla_with_kvcache(
             q=q0.unsqueeze(0),
@@ -1112,6 +1131,10 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             restore_indices,
             fused_kv.size(0),
         ).unsqueeze(1)
+        if flash_mla_sparse_fwd is None:
+            raise RuntimeError(
+                "flash_mla_sparse_fwd is unavailable; requires CUDA >= 12.9 and flash_mla"
+            )
         out, _, _ = flash_mla_sparse_fwd(
             q0,
             fused_kv.unsqueeze(1),

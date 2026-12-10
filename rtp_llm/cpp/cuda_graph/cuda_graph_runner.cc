@@ -670,17 +670,23 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
 
     const size_t graph_idx =
         is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
-    auto&      py_model_inputs_     = graph_instances_[graph_idx].mem_hold_.py_model_inputs_;
+    auto&       py_model_inputs_     = graph_instances_[graph_idx].mem_hold_.py_model_inputs_;
     const auto& attn_pyobj           = graph_instances_[graph_idx].mem_hold_.attn_pyobj_;
-    const bool uses_device_metadata = graph_instances_[graph_idx].mem_hold_.uses_device_metadata_;
-    const bool skip_host_bt_mirror = uses_device_metadata || graph_instances_[graph_idx].mem_hold_.skip_host_block_table_mirror_d2h_;
-    const bool has_tagged_cache     = !inputs.attention_inputs_by_tag.empty();
+    const bool  uses_device_metadata = graph_instances_[graph_idx].mem_hold_.uses_device_metadata_;
+    const bool  skip_host_bt_mirror =
+        uses_device_metadata || graph_instances_[graph_idx].mem_hold_.skip_host_block_table_mirror_d2h_;
+    const bool has_tagged_cache = !inputs.attention_inputs_by_tag.empty();
     const int  selected_graph_batch_size =
         is_prefill_cuda_graph_mode_ ? static_cast<int>(py_model_inputs_.attention_inputs.input_lengths.numel()) :
-                                       state.current_real_graph_bs;
+                                      state.current_real_graph_bs;
     const bool has_padded_rows = state.current_batch_size < selected_graph_batch_size;
+    const bool uses_fixed_width_query_padding =
+        is_target_verify_ || (sequence_parallel_size_ > 1 && usesFixedCapacityMtpDraftPrefillCudaGraph());
+    const int     live_tokens = is_prefill_cuda_graph_mode_ ? state.current_seq_len : state.seq_len_sum;
+    const int64_t valid_tokens =
+        inputs.attention_inputs.valid_token_count >= 0 ? inputs.attention_inputs.valid_token_count : live_tokens;
     // Capacity reuse changes only ownership inside the already captured C rows.
-    // Generic target verification keeps its fixed-width dummy requests.
+    // Generic target verification and fixed-capacity MTP draft prefill keep fixed-width dummy requests.
     const int64_t dummy_tokens =
         dspark_capacity_query_width_ != 0 ?
             py_model_inputs_.input_ids.numel() - state.seq_len_sum :
@@ -695,15 +701,17 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
 
     // These values are ordinary host scalars, not captured tensor storage. A
     // replay can keep the same graph shape while prefix reuse changes the total
-    // KV length, so refresh them for every cache group before replanning. Dummy
-    // graph rows are an implementation detail and must not contribute to the
-    // request-level totals.
+    // KV length, so refresh them for every cache group before replanning.
     py_model_inputs_.attention_inputs.context_total_kv_length = inputs.attention_inputs.context_total_kv_length;
     py_model_inputs_.attention_inputs.total_tokens            = inputs.attention_inputs.total_tokens;
+    if (sequence_parallel_size_ > 1) {
+        py_model_inputs_.attention_inputs.valid_token_count = valid_tokens;
+    }
     for (auto& [tag, tagged_inputs] : py_model_inputs_.attention_inputs_by_tag) {
         (void)tag;
-        tagged_inputs.context_total_kv_length = inputs.attention_inputs.context_total_kv_length;
-        tagged_inputs.total_tokens            = inputs.attention_inputs.total_tokens;
+        tagged_inputs.context_total_kv_length = py_model_inputs_.attention_inputs.context_total_kv_length;
+        tagged_inputs.total_tokens            = py_model_inputs_.attention_inputs.total_tokens;
+        tagged_inputs.valid_token_count       = py_model_inputs_.attention_inputs.valid_token_count;
     }
 
     // Per-launch capacity contract: see fuse_copy_util.h sizing rationale.
@@ -884,6 +892,17 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
     CudaGraphPrepareFillParams fill_params;
     {
         RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(fused_fill)");
+        if (sequence_parallel_size_ > 1) {
+            auto& destination = py_model_inputs_.attention_inputs.valid_token_mask;
+            RTP_LLM_CHECK_WITH_INFO(destination.defined() && destination.is_cuda()
+                                        && destination.scalar_type() == torch::kBool && destination.is_contiguous()
+                                        && valid_tokens >= 0 && valid_tokens <= live_tokens
+                                        && live_tokens <= destination.numel(),
+                                    "SP graph valid_token_count must be within live and captured token bounds");
+            fill_params.valid_token_mask  = destination.data_ptr<bool>();
+            fill_params.mask_count        = destination.numel();
+            fill_params.valid_token_count = valid_tokens;
+        }
         if (py_model_inputs_.attention_inputs.linear_replay) {
             auto& replay = *py_model_inputs_.attention_inputs.linear_replay;
             // The replay metadata copy below overwrites the live request slots.
@@ -906,7 +925,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
                                               0);
             }
         }
-        if (is_target_verify_ && has_padded_rows) {
+        if (uses_fixed_width_query_padding && has_padded_rows) {
             // Fixed-width graphs keep positive dummy rows. V41 capacity reuse
             // spends some of those rows on real requests, leaving full/partial/
             // zero ghosts. Both cumulative tails must still end at captured C.
@@ -925,18 +944,20 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
                 addCudaGraphPrepareFillRegion(fill_params, tensor, zero_start, selected_graph_batch_size, 0);
             };
             fill_lengths(py_model_inputs_.attention_inputs.input_lengths_device);
-            fill_lengths(py_model_inputs_.attention_inputs.sequence_lengths_plus_1_device);
+            if (is_target_verify_) {
+                fill_lengths(py_model_inputs_.attention_inputs.sequence_lengths_plus_1_device);
+            }
             addCudaGraphPrepareIotaRegion(fill_params,
                                           py_model_inputs_.attention_inputs.cu_seqlens_device,
                                           state.current_batch_size + 1,
                                           full_end + 1,
-                                          state.seq_len_sum + num_tokens_per_bs_,
+                                          live_tokens + num_tokens_per_bs_,
                                           num_tokens_per_bs_);
             addCudaGraphPrepareFillRegion(fill_params,
                                           py_model_inputs_.attention_inputs.cu_seqlens_device,
                                           full_end + 1,
                                           selected_graph_batch_size + 1,
-                                          state.seq_len_sum + dummy_tokens);
+                                          live_tokens + dummy_tokens);
             addCudaGraphPrepareFillRegionFromDevice(fill_params,
                                                     py_model_inputs_.attention_inputs.cu_kv_seqlens_device,
                                                     state.current_batch_size + 1,
@@ -997,8 +1018,8 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
         // every uncovered token row before replay: attention masks make the
         // row logically empty, while dense/recurrent layers still execute over
         // the captured shape and must not observe a departed request's hidden
-        // state. input_ids share the fused metadata fill below; hidden states
-        // use PyTorch's native async memset for their actual dtype.
+        // state. Fill input_ids with the metadata kernel and zero the hidden tail
+        // on the same stream before replay.
         const int64_t live_input_tokens = is_prefill_cuda_graph_mode_ ? state.current_seq_len : state.seq_len_sum;
         // Generation-prefill fills its token tail with the configured pad ID in
         // prepareInputData(); preserve that role-local value during metadata preparation.
@@ -1038,7 +1059,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
         }
         // Device-metadata paths execute fill_params via tryInvokeCudaGraphPrepare
         // (or the !fused fallback below) so fills fuse with D2D/strided copies.
-        if (!uses_device_metadata && fill_params.region_count > 0) {
+        if (!uses_device_metadata && (fill_params.region_count > 0 || fill_params.mask_count > 0)) {
             invokeCudaGraphPrepareFill(fill_params, cuda_graph::graphGetCurrentStream().stream());
         }
     }
@@ -1061,20 +1082,8 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
     }
 #endif
 
-    if (!has_tagged_cache && !skip_host_bt_mirror) {
-        // The host mirror must be cleared with the device block table. fillParams
-        // walks every graph-batch row and may dereference padding rows when a
-        // backend keeps input_lengths uniform for graph-stable cu_seqlens. Without
-        // this reset, a padding row can retain a previous replay's block ID and
-        // route a KV write into a live request's block. Block 0 is reserved and is
-        // therefore the safe destination for padding rows.
-        auto& host_bt = py_model_inputs_.attention_inputs.kv_cache_kernel_block_id;
-        if (host_bt.defined() && host_bt.numel() > 0 && !host_bt.is_cuda() && host_bt.is_contiguous()) {
-            std::memset(host_bt.data_ptr(), 0, static_cast<size_t>(host_bt.numel()) * host_bt.element_size());
-        } else if (host_bt.defined() && host_bt.numel() > 0 && !host_bt.is_cuda()) {
-            host_bt.zero_();
-        }
-    }
+    // stridedCopyHost clears every region not overwritten by the current table,
+    // including padding rows. Avoid clearing the live region a second time here.
 
     // Graph kernels consume the group-local kernel block tables. Model-owned
     // state caches derive their page views from those same tables. Cache-store
@@ -1172,15 +1181,6 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
                                     "CUDA graph capture has no attention input for tag=%s",
                                     tag.c_str());
             auto& dst_inputs = dst_it->second;
-            if (!skip_host_bt_mirror && dst_inputs.kv_cache_kernel_block_id.defined()
-                && dst_inputs.kv_cache_kernel_block_id.numel() > 0 && !dst_inputs.kv_cache_kernel_block_id.is_cuda()) {
-                auto& host_bt = dst_inputs.kv_cache_kernel_block_id;
-                if (host_bt.is_contiguous()) {
-                    std::memset(host_bt.data_ptr(), 0, static_cast<size_t>(host_bt.numel()) * host_bt.element_size());
-                } else {
-                    host_bt.zero_();
-                }
-            }
             tryAddStridedD2DCopy(src_inputs.kv_cache_kernel_block_id_device,
                                  dst_inputs.kv_cache_kernel_block_id_device);
         }
@@ -1215,7 +1215,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
         (void)metadata;
 #endif
         if (!fused) {
-            if (uses_device_metadata && fill_params.region_count > 0) {
+            if (uses_device_metadata && (fill_params.region_count > 0 || fill_params.mask_count > 0)) {
                 invokeCudaGraphPrepareFill(fill_params, cuda_graph::graphGetCurrentStream().stream());
             }
 #endif
@@ -1420,7 +1420,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
 
     // Keep the host mirrors consistent with the device-side replay contract.
     // CUDA/HIP device tails were already prepared by the single fused launch above.
-    if (!uses_device_metadata && has_padded_rows && is_target_verify_) {
+    if (!uses_device_metadata && has_padded_rows && uses_fixed_width_query_padding) {
         py_model_inputs_.attention_inputs.prefix_lengths.slice(0, state.current_batch_size, selected_graph_batch_size)
             .fill_(0);
         auto* host_lengths = py_model_inputs_.attention_inputs.input_lengths.data_ptr<int32_t>();
@@ -1431,7 +1431,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
         fillCumulativeDummyRows(py_model_inputs_.attention_inputs.cu_seqlens,
                                 state.current_batch_size,
                                 selected_graph_batch_size,
-                                state.seq_len_sum,
+                                live_tokens,
                                 num_tokens_per_bs_);
 #if !USING_CUDA && !USING_ROCM
         py_model_inputs_.attention_inputs.prefix_lengths_device
@@ -1443,16 +1443,18 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
         fillCumulativeDummyRows(py_model_inputs_.attention_inputs.cu_seqlens_device,
                                 state.current_batch_size,
                                 selected_graph_batch_size,
-                                state.seq_len_sum,
+                                live_tokens,
                                 num_tokens_per_bs_);
         fillCumulativeDummyRows(py_model_inputs_.attention_inputs.cu_kv_seqlens_device,
                                 state.current_batch_size,
                                 selected_graph_batch_size,
                                 inputs.attention_inputs.context_total_kv_length,
                                 num_tokens_per_bs_);
-        py_model_inputs_.attention_inputs.sequence_lengths_plus_1_device
-            .slice(0, state.current_batch_size, selected_graph_batch_size)
-            .fill_(num_tokens_per_bs_);
+        if (is_target_verify_) {
+            py_model_inputs_.attention_inputs.sequence_lengths_plus_1_device
+                .slice(0, state.current_batch_size, selected_graph_batch_size)
+                .fill_(num_tokens_per_bs_);
+        }
 #endif
     } else if (!uses_device_metadata && has_padded_rows && is_prefill_cuda_graph_mode_
                && !isGenerationPrefillCudaGraph()) {
@@ -1690,16 +1692,25 @@ bool CudaGraphRunner::tryGetRealGraphPrefillSeqLen(const PyModelInputs& inputs,
         }
         return false;
     }
+    const auto request_count = inputs.attention_inputs.input_lengths.size(0);
+    if (request_count <= 0 || request_count > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    state.current_batch_size = static_cast<int>(request_count);
     // Request-lane draft graphs retain num_tokens_per_bs_ lanes per request
     // even when acceptance leaves fewer packed tokens.
     int required_capacity = state.current_seq_len;
-    const auto request_rows = inputs.attention_inputs.input_lengths.numel();
     if (usesFixedCapacityMtpDraftPrefillCudaGraph() || (isMtpDraftPrefillCudaGraph() && uses_glm5_buckets_)) {
-        if (request_rows <= 0 || request_rows > static_cast<int64_t>(max_bs_)) {
+        if (request_count > static_cast<int64_t>(max_bs_)) {
             return false;
         }
-        required_capacity = std::max(required_capacity, static_cast<int>(request_rows) * num_tokens_per_bs_);
-    } else if (!isGenerationPrefillCudaGraph() && request_rows > static_cast<int64_t>(max_bs_)) {
+        const int request_capacity = state.current_batch_size * num_tokens_per_bs_;
+        // An SP draft replay fills the whole request tail of the smallest aligned bucket.
+        if (sequence_parallel_size_ > 1 && state.current_seq_len > request_capacity) {
+            return false;
+        }
+        required_capacity = std::max(required_capacity, request_capacity);
+    } else if (!isGenerationPrefillCudaGraph() && request_count > static_cast<int64_t>(max_bs_)) {
         // Ordinary draft/embedding prefill graphs capture exactly max_bs_
         // request rows. max_generate_batch_size can admit decode batches past
         // concurrency_limit, and their packed tokens can still fit a captured
@@ -1707,7 +1718,7 @@ bool CudaGraphRunner::tryGetRealGraphPrefillSeqLen(const PyModelInputs& inputs,
         // failing the block-table row check during graph preparation.
         if (observe_fallback) {
             RTP_LLM_LOG_WARNING("prefill cuda graph: %ld requests exceed captured rows %zu, fallback to normal run",
-                                static_cast<long>(request_rows),
+                                static_cast<long>(request_count),
                                 max_bs_);
         }
         return false;
@@ -1733,13 +1744,12 @@ bool CudaGraphRunner::tryGetRealGraphPrefillSeqLen(const PyModelInputs& inputs,
             }
         } else if (observe_fallback) {
             RTP_LLM_LOG_WARNING("prefill seq_len %d exceeds max captured %d, fallback to normal run",
-                                state.current_seq_len,
+                                required_capacity,
                                 capture_range_.back());
         }
         return false;
     }
     state.current_real_graph_seq_len = *it;
-    state.current_batch_size         = inputs.attention_inputs.input_lengths.size(0);
     if (isGenerationPrefillCudaGraph()) {
         state.real_request_count          = state.current_batch_size;
         state.real_token_count            = state.current_seq_len;
@@ -2415,6 +2425,10 @@ void CudaGraphRunner::initCapture() {
             capture_range_ = getDecodeBatchSizesToCapture();
         }
         if (!dspark_draft_rows_by_batch_.empty()) {
+            RTP_LLM_CHECK_WITH_INFO(sequence_parallel_size_ <= 1,
+                                    "fractional DSpARK CUDA graph is not supported with sequence parallel padding "
+                                    "(sequence_parallel_size=%d)",
+                                    sequence_parallel_size_);
             RTP_LLM_CHECK_WITH_INFO(is_target_verify_ && is_packed_target_verify_ && dspark_capacity_query_width_ > 0
                                         && !capture_range_.empty() && capture_range_.back() > 0
                                         && static_cast<size_t>(capture_range_.back()) <= max_bs_,
@@ -2424,6 +2438,21 @@ void CudaGraphRunner::initCapture() {
             max_bs_        = capture_range_.back();
             max_num_token_ = dspark_fractional_capacities_.back().token_capacity;
         } else {
+            if (sequence_parallel_size_ > 1 && !isMtpDraftPrefillCudaGraph()) {
+                for (auto& size : capture_range_) {
+                    size = is_prefill_cuda_graph_mode_ ?
+                               pad(size, sequence_parallel_size_) :
+                               padSequenceParallelRequests(size, num_tokens_per_bs_, sequence_parallel_size_);
+                }
+                // Alignment preserves bucket order but can merge adjacent buckets.
+                capture_range_.erase(std::unique(capture_range_.begin(), capture_range_.end()), capture_range_.end());
+            }
+            if (isGenerationPrefillCudaGraph()) {
+                RTP_LLM_CHECK_WITH_INFO(!capture_range_.empty() && capture_range_.back() <= max_seq_len_,
+                                        "generation prefill SP-padded capture bucket %d exceeds max_seq_len %d",
+                                        capture_range_.empty() ? 0 : capture_range_.back(),
+                                        max_seq_len_);
+            }
             max_num_token_ = isGenerationPrefillCudaGraph() ? capture_range_.back() : max_bs_ * num_tokens_per_bs_;
         }
         if (is_target_verify_) {
@@ -2442,6 +2471,10 @@ void CudaGraphRunner::initCapture() {
         inputs.input_ids = torch::zeros({max_num_token_}, options_cuda_int32_);
         if (engram_window_size_ > 0) {
             inputs.engram_token_windows = torch::full({max_num_token_, engram_window_size_}, -1, options_cuda_int32_);
+        }
+        if (sequence_parallel_size_ > 1) {
+            inputs.attention_inputs.valid_token_mask =
+                torch::zeros({max_num_token_}, options_cuda_int32_.dtype(torch::kBool));
         }
         // input_hidden_size_ is the configured width of one input_hiddens row.
         // It defaults to hidden_size * hc_mult, may be model-overridden for a
@@ -2793,7 +2826,9 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type) {
         instance.mem_hold_.uses_device_metadata_ =
             !isGenerationPrefillCudaGraph() && !isEmbeddingStylePrefillCudaGraph()
             && cudaGraphBackendFlag(attn_pyobj, "cuda_graph_uses_device_metadata");
-        instance.mem_hold_.skip_host_block_table_mirror_d2h_ = shouldSkipHostBlockTableMirrorD2H(attn_pyobj);
+        instance.mem_hold_.skip_host_block_table_mirror_d2h_ =
+            !isGenerationPrefillCudaGraph() && !isEmbeddingStylePrefillCudaGraph()
+            && shouldSkipHostBlockTableMirrorD2H(attn_pyobj);
         instance.skip_host_prepare_cuda_graph_               = skipsHostPrepare(attn_pyobj);
 #if USING_CUDA && ((TORCH_VERSION_MAJOR > 2) || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 9))
         if (engram_nodes.windows) {
@@ -2890,6 +2925,10 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
         inputs.engram_token_windows =
             capture_mem_hold_.py_model_inputs_.engram_token_windows.slice(0, 0, token_slice_len);
     }
+    if (sequence_parallel_size_ > 1) {
+        inputs.attention_inputs.valid_token_mask =
+            capture_mem_hold_.py_model_inputs_.attention_inputs.valid_token_mask.slice(0, 0, token_slice_len);
+    }
     if (isGenerationPrefillCudaGraph()) {
         // Generation prefill builds embeddings from input_ids. Keep this
         // transport-only tensor empty, matching initCapture(), instead of
@@ -2926,10 +2965,12 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
     inputs.attention_inputs.sequence_lengths =
         capture_mem_hold_.py_model_inputs_.attention_inputs.sequence_lengths.slice(0, 0, batch_size);
     if (capture_mem_hold_.py_model_inputs_.combo_position_ids.defined()) {
-        // Generation-prefill graphs are keyed by token capacity; decode and
-        // legacy prefill graphs retain the batch * tokens-per-batch contract.
-        const int position_token_count = (isGenerationPrefillCudaGraph() || !dspark_fractional_capacities_.empty()) ?
-                                             seq_len_or_tokens :
+        // Generation-prefill, MTP draft prefill, and fractional DSpARK graphs
+        // are keyed by token capacity; decode and legacy prefill graphs retain
+        // the batch * tokens-per-batch contract.
+        const int position_token_count = (isGenerationPrefillCudaGraph() || isMtpDraftPrefillCudaGraph()
+                                          || !dspark_fractional_capacities_.empty()) ?
+                                             token_slice_len :
                                              batch_size * num_tokens_per_bs_;
         inputs.combo_position_ids = capture_mem_hold_.py_model_inputs_.combo_position_ids.slice(
             0, 0, position_token_count * position_id_len_factor_);
